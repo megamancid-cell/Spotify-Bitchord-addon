@@ -514,6 +514,7 @@ static void AMInstallMiniPlayerHooks(void) {
 #pragma mark - Retrine Settings Integration (SGRootPage / SGModPage)
 
 static IMP gAMOrigRootViewDidLoad = NULL;
+static IMP gAMOrigModRebuild = NULL;
 
 static void AMSetObjProp(id obj, NSString *selName, id val) {
     SEL sel = NSSelectorFromString(selName);
@@ -529,18 +530,27 @@ static void AMSetBoolProp(id obj, NSString *selName, BOOL val) {
     }
 }
 
+static Ivar AMFindIvar(id obj, const char *name) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (!iv) {
+        Class modPageCls = NSClassFromString(@"SGModPage");
+        if (modPageCls) iv = class_getInstanceVariable(modPageCls, name);
+    }
+    return iv;
+}
+
 static void AMInjectSettingsRow(UIViewController *rootPage) {
     if (!rootPage) return;
+    Class rootCls = NSClassFromString(@"SGRootPage");
+    if (rootCls && ![rootPage isKindOfClass:rootCls]) return;
+
     Class sectionCls = NSClassFromString(@"SGModSection");
     Class rowCls = NSClassFromString(@"SGModRow");
     if (!sectionCls || !rowCls) return;
 
-    Ivar sectionsIvar = class_getInstanceVariable([rootPage class], "_sections");
-    if (!sectionsIvar) {
-        Class modPageCls = NSClassFromString(@"SGModPage");
-        if (modPageCls) sectionsIvar = class_getInstanceVariable(modPageCls, "_sections");
-    }
+    Ivar sectionsIvar = AMFindIvar(rootPage, "_sections");
     if (!sectionsIvar) return;
+    Ivar shownIvar = AMFindIvar(rootPage, "_shown");
 
     id rawSections = object_getIvar(rootPage, sectionsIvar);
     NSArray *existing = [rawSections isKindOfClass:[NSArray class]] ? (NSArray *)rawSections : @[];
@@ -554,12 +564,12 @@ static void AMInjectSettingsRow(UIViewController *rootPage) {
     AMSetObjProp(row, @"setKeywords:", @"lossless hires apple music badge flac alac");
     AMSetBoolProp(row, @"setShows:", YES);
 
-    NSString *(^valBlock)(void) = ^NSString *{
+    NSString *(^valueBlock)(void) = ^NSString *{
         return AMBadgeEnabled() ? @"On" : @"Off";
     };
-    AMSetObjProp(row, @"setValue:", valBlock);
+    AMSetObjProp(row, @"setValue:", valueBlock);
 
-    void (^actBlock)(void) = ^{
+    void (^actionBlock)(void) = ^{
         UIViewController *strongRoot = weakRoot;
         if (!strongRoot) return;
         AMAudioBadgeSettingsVC *vc = [[AMAudioBadgeSettingsVC alloc] initWithStyle:UITableViewStyleInsetGrouped];
@@ -570,9 +580,8 @@ static void AMInjectSettingsRow(UIViewController *rootPage) {
             [strongRoot presentViewController:nav animated:YES completion:nil];
         }
     };
-    AMSetObjProp(row, @"setAction:", actBlock);
+    AMSetObjProp(row, @"setAction:", actionBlock);
 
-    // Append into existing "Addons" section if BitChordAddon created it; otherwise create one.
     SEL titleSel = NSSelectorFromString(@"title");
     SEL rowsSel = NSSelectorFromString(@"rows");
     NSMutableArray *updated = [existing mutableCopy];
@@ -587,7 +596,7 @@ static void AMInjectSettingsRow(UIViewController *rootPage) {
                     if ([r respondsToSelector:titleSel]) {
                         id rt = ((id (*)(id, SEL))objc_msgSend)(r, titleSel);
                         if ([rt isKindOfClass:[NSString class]] && [rt isEqualToString:@"Lossless Badge"]) {
-                            return; // Already added
+                            return;
                         }
                     }
                 }
@@ -604,14 +613,39 @@ static void AMInjectSettingsRow(UIViewController *rootPage) {
         id section = [[sectionCls alloc] init];
         AMSetObjProp(section, @"setTitle:", @"Addons");
         AMSetObjProp(section, @"setRows:", @[row]);
-        AMSetObjProp(section, @"setFooter:", @"Configure companion audio enhancements.");
+        AMSetObjProp(section, @"setFooter:", @"Manage companion addons and audio badges.");
         [updated addObject:section];
     }
 
-    object_setIvar(rootPage, sectionsIvar, [updated copy]);
-    SEL rebuildSel = NSSelectorFromString(@"rebuild");
-    if ([rootPage respondsToSelector:rebuildSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(rootPage, rebuildSel);
+    NSArray *finalSections = [updated copy];
+    object_setIvar(rootPage, sectionsIvar, finalSections);
+
+    if (shownIvar) {
+        id rawShown = object_getIvar(rootPage, shownIvar);
+        if ([rawShown isKindOfClass:[NSArray class]]) {
+            NSMutableArray *shownCopy = [(NSArray *)rawShown mutableCopy];
+            id addonsSec = nil;
+            for (id sec in finalSections) {
+                if ([sec respondsToSelector:titleSel]) {
+                    id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
+                    if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
+                        addonsSec = sec;
+                        break;
+                    }
+                }
+            }
+            if (addonsSec && ![shownCopy containsObject:addonsSec]) {
+                [shownCopy addObject:addonsSec];
+                object_setIvar(rootPage, shownIvar, [shownCopy copy]);
+            }
+        }
+    }
+
+    if ([rootPage respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(rootPage, @selector(tableView));
+        if ([tv isKindOfClass:[UITableView class]]) {
+            [tv reloadData];
+        }
     }
 }
 
@@ -622,21 +656,43 @@ static void AMHook_rootViewDidLoad(id self, SEL _cmd) {
     AMInjectSettingsRow((UIViewController *)self);
 }
 
-static void AMInstallSettingsHook(void) {
-    static BOOL installed = NO;
-    if (installed) return;
+static void AMHook_modRebuild(id self, SEL _cmd) {
+    if (gAMOrigModRebuild) {
+        ((void (*)(id, SEL))gAMOrigModRebuild)(self, _cmd);
+    }
     Class rootCls = NSClassFromString(@"SGRootPage");
-    if (!rootCls) return;
-    Method m = class_getInstanceMethod(rootCls, @selector(viewDidLoad));
-    if (m) {
-        gAMOrigRootViewDidLoad = method_getImplementation(m);
-        method_setImplementation(m, (IMP)AMHook_rootViewDidLoad);
-        installed = YES;
+    if (rootCls && [self isKindOfClass:rootCls]) {
+        AMInjectSettingsRow((UIViewController *)self);
+    }
+}
+
+static void AMInstallSettingsHook(void) {
+    static BOOL installedRoot = NO;
+    static BOOL installedRebuild = NO;
+
+    Class rootCls = NSClassFromString(@"SGRootPage");
+    if (rootCls && !installedRoot) {
+        Method m = class_getInstanceMethod(rootCls, @selector(viewDidLoad));
+        if (m) {
+            gAMOrigRootViewDidLoad = method_getImplementation(m);
+            method_setImplementation(m, (IMP)AMHook_rootViewDidLoad);
+            installedRoot = YES;
+        }
+    }
+    Class modCls = NSClassFromString(@"SGModPage");
+    if (modCls && !installedRebuild) {
+        SEL rebuildSel = NSSelectorFromString(@"rebuild");
+        Method m = class_getInstanceMethod(modCls, rebuildSel);
+        if (m) {
+            gAMOrigModRebuild = method_getImplementation(m);
+            method_setImplementation(m, (IMP)AMHook_modRebuild);
+            installedRebuild = YES;
+        }
     }
 }
 
 __attribute__((constructor))
-static void AMAudioBadgeInit(void) {
+static void AMTweakInit(void) {
     void (^installAll)(NSNotification *) = ^(NSNotification *note) {
         AMInstallMiniPlayerHooks();
         AMInstallSettingsHook();
@@ -651,4 +707,7 @@ static void AMAudioBadgeInit(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:installAll];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        installAll(nil);
+    });
 }

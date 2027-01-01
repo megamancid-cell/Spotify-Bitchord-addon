@@ -1740,6 +1740,7 @@ static void BCInstallHooks(void) {
 #pragma mark - Retrine Settings Integration (SGRootPage / SGModPage)
 
 static IMP gBCOrigRootViewDidLoad = NULL;
+static IMP gBCOrigModRebuild = NULL;
 
 static void BCSetObjProp(id obj, NSString *selName, id val) {
     SEL sel = NSSelectorFromString(selName);
@@ -1755,33 +1756,30 @@ static void BCSetBoolProp(id obj, NSString *selName, BOOL val) {
     }
 }
 
+static Ivar BCFindIvar(id obj, const char *name) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (!iv) {
+        Class modPageCls = NSClassFromString(@"SGModPage");
+        if (modPageCls) iv = class_getInstanceVariable(modPageCls, name);
+    }
+    return iv;
+}
+
 static void BCInjectSettingsRow(UIViewController *rootPage) {
     if (!rootPage) return;
+    Class rootCls = NSClassFromString(@"SGRootPage");
+    if (rootCls && ![rootPage isKindOfClass:rootCls]) return;
 
     Class sectionCls = NSClassFromString(@"SGModSection");
     Class rowCls = NSClassFromString(@"SGModRow");
     if (!sectionCls || !rowCls) return;
 
-    Ivar sectionsIvar = class_getInstanceVariable([rootPage class], "_sections");
-    if (!sectionsIvar) {
-        Class modPageCls = NSClassFromString(@"SGModPage");
-        if (modPageCls) sectionsIvar = class_getInstanceVariable(modPageCls, "_sections");
-    }
+    Ivar sectionsIvar = BCFindIvar(rootPage, "_sections");
     if (!sectionsIvar) return;
+    Ivar shownIvar = BCFindIvar(rootPage, "_shown");
 
     id rawSections = object_getIvar(rootPage, sectionsIvar);
     NSArray *existing = [rawSections isKindOfClass:[NSArray class]] ? (NSArray *)rawSections : @[];
-
-    // Avoid duplicating the section if viewDidLoad fires again
-    SEL titleSel = NSSelectorFromString(@"title");
-    for (id sec in existing) {
-        if ([sec respondsToSelector:titleSel]) {
-            id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
-            if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
-                return;
-            }
-        }
-    }
 
     __weak UIViewController *weakRoot = rootPage;
 
@@ -1815,18 +1813,71 @@ static void BCInjectSettingsRow(UIViewController *rootPage) {
     };
     BCSetObjProp(row, @"setAction:", actionBlock);
 
-    id section = [[sectionCls alloc] init];
-    BCSetObjProp(section, @"setTitle:", @"Addons");
-    BCSetObjProp(section, @"setRows:", @[row]);
-    BCSetObjProp(section, @"setFooter:", @"Manage BitChord HTTP addon manifests and auto-resolve playback.");
-
+    SEL titleSel = NSSelectorFromString(@"title");
+    SEL rowsSel = NSSelectorFromString(@"rows");
     NSMutableArray *updated = [existing mutableCopy];
-    [updated addObject:section];
-    object_setIvar(rootPage, sectionsIvar, [updated copy]);
+    BOOL inserted = NO;
 
-    SEL rebuildSel = NSSelectorFromString(@"rebuild");
-    if ([rootPage respondsToSelector:rebuildSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(rootPage, rebuildSel);
+    for (id sec in updated) {
+        if ([sec respondsToSelector:titleSel] && [sec respondsToSelector:rowsSel]) {
+            id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
+            if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
+                NSArray *curRows = ((id (*)(id, SEL))objc_msgSend)(sec, rowsSel) ?: @[];
+                for (id r in curRows) {
+                    if ([r respondsToSelector:titleSel]) {
+                        id rt = ((id (*)(id, SEL))objc_msgSend)(r, titleSel);
+                        if ([rt isKindOfClass:[NSString class]] && [rt isEqualToString:@"BitChord Addons"]) {
+                            return; // Already present
+                        }
+                    }
+                }
+                NSMutableArray *newRows = [curRows mutableCopy];
+                [newRows addObject:row];
+                BCSetObjProp(sec, @"setRows:", [newRows copy]);
+                inserted = YES;
+                break;
+            }
+        }
+    }
+
+    if (!inserted) {
+        id section = [[sectionCls alloc] init];
+        BCSetObjProp(section, @"setTitle:", @"Addons");
+        BCSetObjProp(section, @"setRows:", @[row]);
+        BCSetObjProp(section, @"setFooter:", @"Manage companion addons and audio badges.");
+        [updated addObject:section];
+    }
+
+    NSArray *finalSections = [updated copy];
+    object_setIvar(rootPage, sectionsIvar, finalSections);
+
+    // Keep _shown in sync WITHOUT calling -rebuild (calling -rebuild would re-run _build() and wipe our section!)
+    if (shownIvar) {
+        id rawShown = object_getIvar(rootPage, shownIvar);
+        if ([rawShown isKindOfClass:[NSArray class]]) {
+            NSMutableArray *shownCopy = [(NSArray *)rawShown mutableCopy];
+            id addonsSec = nil;
+            for (id sec in finalSections) {
+                if ([sec respondsToSelector:titleSel]) {
+                    id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
+                    if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
+                        addonsSec = sec;
+                        break;
+                    }
+                }
+            }
+            if (addonsSec && ![shownCopy containsObject:addonsSec]) {
+                [shownCopy addObject:addonsSec];
+                object_setIvar(rootPage, shownIvar, [shownCopy copy]);
+            }
+        }
+    }
+
+    if ([rootPage respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(rootPage, @selector(tableView));
+        if ([tv isKindOfClass:[UITableView class]]) {
+            [tv reloadData];
+        }
     }
 }
 
@@ -1837,23 +1888,43 @@ static void BCHook_rootViewDidLoad(id self, SEL _cmd) {
     BCInjectSettingsRow((UIViewController *)self);
 }
 
+static void BCHook_modRebuild(id self, SEL _cmd) {
+    if (gBCOrigModRebuild) {
+        ((void (*)(id, SEL))gBCOrigModRebuild)(self, _cmd);
+    }
+    Class rootCls = NSClassFromString(@"SGRootPage");
+    if (rootCls && [self isKindOfClass:rootCls]) {
+        BCInjectSettingsRow((UIViewController *)self);
+    }
+}
+
 static void BCInstallSettingsHook(void) {
-    static BOOL installed = NO;
-    if (installed) return;
+    static BOOL installedRoot = NO;
+    static BOOL installedRebuild = NO;
 
-    Class rootClass = NSClassFromString(@"SGRootPage");
-    if (!rootClass) return;
-
-    Method m = class_getInstanceMethod(rootClass, @selector(viewDidLoad));
-    if (m) {
-        gBCOrigRootViewDidLoad = method_getImplementation(m);
-        method_setImplementation(m, (IMP)BCHook_rootViewDidLoad);
-        installed = YES;
+    Class rootCls = NSClassFromString(@"SGRootPage");
+    if (rootCls && !installedRoot) {
+        Method m = class_getInstanceMethod(rootCls, @selector(viewDidLoad));
+        if (m) {
+            gBCOrigRootViewDidLoad = method_getImplementation(m);
+            method_setImplementation(m, (IMP)BCHook_rootViewDidLoad);
+            installedRoot = YES;
+        }
+    }
+    Class modCls = NSClassFromString(@"SGModPage");
+    if (modCls && !installedRebuild) {
+        SEL rebuildSel = NSSelectorFromString(@"rebuild");
+        Method m = class_getInstanceMethod(modCls, rebuildSel);
+        if (m) {
+            gBCOrigModRebuild = method_getImplementation(m);
+            method_setImplementation(m, (IMP)BCHook_modRebuild);
+            installedRebuild = YES;
+        }
     }
 }
 
 __attribute__((constructor))
-static void BitChordAddonInit(void) {
+static void BCTweakInit(void) {
     void (^installAll)(NSNotification *) = ^(NSNotification *note) {
         BCInstallHooks();
         BCInstallSettingsHook();
@@ -1868,4 +1939,7 @@ static void BitChordAddonInit(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:installAll];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        installAll(nil);
+    });
 }
