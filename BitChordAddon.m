@@ -402,7 +402,7 @@ static IMP gBCOrigShowChanged = NULL;
     if (!_player) {
         _player = [AVPlayer playerWithURL:streamURL];
     } else {
-        [_player replaceCurrentItemWithPlayerItem:[AVPlayerItem playerWithURL:streamURL]];
+        [_player replaceCurrentItemWithPlayerItem:[AVPlayerItem playerItemWithURL:streamURL]];
     }
 
     _activeTrack = track;
@@ -564,6 +564,31 @@ static BOOL BCHook_miniRunCommand(id self, SEL _cmd, NSInteger cmd, NSInteger di
 
 static NSString *gBCLastResolvedKey = nil;
 
+static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *query) {
+    if (!BCIsAutoResolveEnabled() || idx >= manifestURLs.count) return;
+    if (![gBCLastResolvedKey isEqualToString:trackKey]) return;
+
+    [[BCClient shared] fetchManifest:manifestURLs[idx] completion:^(BCAddon *addon, NSError *err) {
+        if (!addon || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) {
+            BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+            return;
+        }
+        [[BCClient shared] searchAddon:addon query:query completion:^(NSArray<BCTrack *> *tracks, NSError *searchErr) {
+            if (!BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
+            BCTrack *match = tracks.firstObject;
+            if (!match) {
+                BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                return;
+            }
+            [[BCClient shared] resolveStreamForTrack:match completion:^(NSURL *streamURL, NSError *streamErr) {
+                if (!streamURL || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
+                // Play directly in the background AVPlayer wired to SGRMiniPlayer (no pop-up sheet).
+                [[BCPlaybackEngine shared] playTrack:match streamURL:streamURL];
+            }];
+        }];
+    }];
+}
+
 static void BCAutoResolveTrack(NSString *trackKey, NSString *title, NSString *artist) {
     if (!BCIsAutoResolveEnabled()) return;
     NSArray<NSString *> *manifestURLs = [[BCAddonStore shared] savedManifestURLs];
@@ -572,32 +597,7 @@ static void BCAutoResolveTrack(NSString *trackKey, NSString *title, NSString *ar
     NSString *query = artist.length > 0 ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
     if (query.length == 0) return;
 
-    __block void (^checkAtIndex)(NSUInteger);
-    checkAtIndex = ^(NSUInteger idx) {
-        if (!BCIsAutoResolveEnabled() || idx >= manifestURLs.count) return;
-        if (![gBCLastResolvedKey isEqualToString:trackKey]) return;
-
-        [[BCClient shared] fetchManifest:manifestURLs[idx] completion:^(BCAddon *addon, NSError *err) {
-            if (!addon || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) {
-                checkAtIndex(idx + 1);
-                return;
-            }
-            [[BCClient shared] searchAddon:addon query:query completion:^(NSArray<BCTrack *> *tracks, NSError *searchErr) {
-                if (!BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
-                BCTrack *match = tracks.firstObject;
-                if (!match) {
-                    checkAtIndex(idx + 1);
-                    return;
-                }
-                [[BCClient shared] resolveStreamForTrack:match completion:^(NSURL *streamURL, NSError *streamErr) {
-                    if (!streamURL || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
-                    // Play directly in the background AVPlayer wired to SGRMiniPlayer (no pop-up sheet).
-                    [[BCPlaybackEngine shared] playTrack:match streamURL:streamURL];
-                }];
-            }];
-        }];
-    };
-    checkAtIndex(0);
+    BCAutoResolveTrackAtIndex(manifestURLs, 0, trackKey, query);
 }
 
 static void BCHandleNowPlayingState(id state) {
