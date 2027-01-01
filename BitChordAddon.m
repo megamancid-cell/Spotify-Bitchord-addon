@@ -357,12 +357,15 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
 + (instancetype)shared;
 + (nullable NSString *)normalizeManifestURL:(NSString *)rawInput baseURLOut:(NSString * _Nullable * _Nullable)baseURLOut;
 - (void)fetchManifest:(NSString *)rawURL completion:(void (^)(BCAddon * _Nullable addon, NSError * _Nullable error))completion;
+- (void)fetchManifest:(NSString *)rawURL bypassCache:(BOOL)bypassCache completion:(void (^)(BCAddon * _Nullable addon, NSError * _Nullable error))completion;
+- (void)prewarmEnabledAddons;
 - (void)searchAddon:(BCAddon *)addon query:(NSString *)query completion:(void (^)(NSArray<BCTrack *> *tracks, NSError * _Nullable error))completion;
 - (void)resolveStreamForTrack:(BCTrack *)track completion:(void (^)(NSURL * _Nullable streamURL, NSError * _Nullable error))completion;
 @end
 
 @implementation BCClient {
     NSURLSession *_session;
+    NSMutableDictionary<NSString *, NSDictionary *> *_manifestCache;
 }
 
 + (instancetype)shared {
@@ -378,13 +381,16 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
     self = [super init];
     if (self) {
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
-        config.timeoutIntervalForRequest = 6.0;
-        config.timeoutIntervalForResource = 10.0;
+        config.timeoutIntervalForRequest = 7.0;
+        config.timeoutIntervalForResource = 12.0;
+        config.waitsForConnectivity = NO;
+        config.HTTPMaximumConnectionsPerHost = 6;
         config.HTTPAdditionalHeaders = @{
             @"User-Agent": kBCUserAgent,
             @"Accept": @"application/json"
         };
         _session = [NSURLSession sessionWithConfiguration:config];
+        _manifestCache = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -428,8 +434,18 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
 }
 
 - (void)performJSONGET:(NSURL *)url completion:(void (^)(id _Nullable json, NSError * _Nullable error))completion {
+    [self performJSONGET:url retriesLeft:1 completion:completion];
+}
+
+- (void)performJSONGET:(NSURL *)url retriesLeft:(NSInteger)retriesLeft completion:(void (^)(id _Nullable json, NSError * _Nullable error))completion {
     NSURLSessionDataTask *task = [_session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (error) {
+            if (retriesLeft > 0 && (error.code == NSURLErrorTimedOut || error.code == NSURLErrorNetworkConnectionLost)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self performJSONGET:url retriesLeft:retriesLeft - 1 completion:completion];
+                });
+                return;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); });
             return;
         }
@@ -456,11 +472,28 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
 }
 
 - (void)fetchManifest:(NSString *)rawURL completion:(void (^)(BCAddon * _Nullable, NSError * _Nullable))completion {
+    [self fetchManifest:rawURL bypassCache:NO completion:completion];
+}
+
+- (void)fetchManifest:(NSString *)rawURL bypassCache:(BOOL)bypassCache completion:(void (^)(BCAddon * _Nullable, NSError * _Nullable))completion {
     NSString *baseURL = nil;
     NSString *manifestURLString = [BCClient normalizeManifestURL:rawURL baseURLOut:&baseURL];
     if (!manifestURLString || !baseURL) {
         completion(nil, [self errorWithCode:400 message:@"Enter a valid HTTPS addon or /manifest.json URL."]);
         return;
+    }
+
+    if (!bypassCache) {
+        NSDictionary *cached = _manifestCache[manifestURLString];
+        if (cached) {
+            NSTimeInterval ts = [cached[@"ts"] doubleValue];
+            BCAddon *addon = cached[@"addon"];
+            // Reuse cached manifest for 5 minutes to skip an extra HTTP round-trip on every track change.
+            if (addon && ([[NSDate date] timeIntervalSince1970] - ts) < 300.0) {
+                completion(addon, nil);
+                return;
+            }
+        }
     }
 
     [self performJSONGET:[NSURL URLWithString:manifestURLString] completion:^(id json, NSError *error) {
@@ -483,8 +516,23 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
         addon.manifestURLString = manifestURLString;
         addon.resources = [dict[@"resources"] isKindOfClass:[NSArray class]] ? dict[@"resources"] : @[];
         addon.enabled = YES;
+        self->_manifestCache[manifestURLString] = @{
+            @"addon": addon,
+            @"ts": @([[NSDate date] timeIntervalSince1970])
+        };
         completion(addon, nil);
     }];
+}
+
+- (void)prewarmEnabledAddons {
+    if (!BCIsAutoResolveEnabled()) return;
+    NSArray<NSString *> *urls = [[BCAddonStore shared] savedManifestURLs];
+    for (NSString *u in urls) {
+        if (!BCIsAddonEnabled(u)) continue;
+        [self fetchManifest:u bypassCache:NO completion:^(BCAddon *addon, NSError *error) {
+            // Keep TCP/TLS and manifest cache warm right at app launch.
+        }];
+    }
 }
 
 - (void)searchAddon:(BCAddon *)addon query:(NSString *)query completion:(void (^)(NSArray<BCTrack *> *, NSError * _Nullable))completion {
@@ -712,6 +760,7 @@ static IMP gBCOrigShowChanged = NULL;
 - (void)setPaused:(BOOL)paused;
 - (void)stop;
 - (void)pauseSpotifyNativeIfNeeded;
+- (NSDictionary<NSString *, NSString *> *)currentAudioDetails;
 - (void)syncMiniPlayerUI;
 - (void)updateSystemNowPlayingInfo;
 @end
@@ -1218,6 +1267,141 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
     // already displays the matching track title, artist, and artwork during auto-resolve.
 }
 
+static NSString *BCFormatNameForAudioID(UInt32 formatID) {
+    switch (formatID) {
+        case kAudioFormatFLAC:           return @"FLAC";
+        case kAudioFormatAppleLossless:  return @"ALAC";
+        case kAudioFormatLinearPCM:      return @"PCM";
+        case kAudioFormatMPEG4AAC:       return @"AAC";
+        case kAudioFormatMPEG4AAC_HE:    return @"HE-AAC";
+        case kAudioFormatMPEG4AAC_HE_V2: return @"HE-AAC v2";
+        case kAudioFormatMPEGLayer3:     return @"MP3";
+        case kAudioFormatOpus:           return @"Opus";
+        case kAudioFormatAC3:            return @"AC-3 (Dolby Digital)";
+        case kAudioFormatEnhancedAC3:    return @"E-AC-3 (Dolby Digital Plus)";
+        default: {
+            if (formatID == 0) return @"Unknown";
+            char cc[5] = {
+                (char)((formatID >> 24) & 0xFF),
+                (char)((formatID >> 16) & 0xFF),
+                (char)((formatID >> 8) & 0xFF),
+                (char)(formatID & 0xFF),
+                0
+            };
+            NSString *s = [[NSString stringWithUTF8String:cc] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            return s.length > 0 ? s : @"Unknown";
+        }
+    }
+}
+
+static NSString *BCBitDepthFromASBD(const AudioStreamBasicDescription *asbd) {
+    if (!asbd) return @"—";
+    if (asbd->mBitsPerChannel > 0) {
+        return [NSString stringWithFormat:@"%u-bit", (unsigned int)asbd->mBitsPerChannel];
+    }
+    if (asbd->mFormatID == kAudioFormatAppleLossless || asbd->mFormatID == kAudioFormatFLAC) {
+        switch (asbd->mFormatFlags) {
+            case 1: return @"16-bit";
+            case 2: return @"20-bit";
+            case 3: return @"24-bit";
+            case 4: return @"32-bit";
+            default: break;
+        }
+    }
+    return @"—";
+}
+
+- (NSDictionary<NSString *, NSString *> *)currentAudioDetails {
+    NSMutableDictionary<NSString *, NSString *> *info = [NSMutableDictionary dictionary];
+    AVPlayerItem *item = _player.currentItem;
+    AVAsset *asset = item.asset;
+
+    NSString *codec = nil;
+    NSString *sampleRate = nil;
+    NSString *bitDepth = nil;
+    NSString *channels = nil;
+    NSString *bitrate = nil;
+    NSString *durationStr = nil;
+
+    // 1. Inspect audio track format description (ASBD) from CoreMedia
+    if (asset) {
+        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        AVAssetTrack *audioTrack = tracks.firstObject;
+        if (audioTrack) {
+            if (audioTrack.formatDescriptions.count > 0) {
+                CMFormatDescriptionRef fmtDesc = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
+                if (fmtDesc) {
+                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc);
+                    if (asbd) {
+                        codec = BCFormatNameForAudioID(asbd->mFormatID);
+                        if (asbd->mSampleRate > 0) {
+                            double khz = asbd->mSampleRate / 1000.0;
+                            if (fabs(khz - round(khz)) < 0.01) {
+                                sampleRate = [NSString stringWithFormat:@"%.0f kHz", khz];
+                            } else {
+                                sampleRate = [NSString stringWithFormat:@"%.1f kHz", khz];
+                            }
+                        }
+                        NSString *bd = BCBitDepthFromASBD(asbd);
+                        if (![bd isEqualToString:@"—"]) bitDepth = bd;
+                        if (asbd->mChannelsPerFrame == 1) channels = @"Mono (1 ch)";
+                        else if (asbd->mChannelsPerFrame == 2) channels = @"Stereo (2 ch)";
+                        else if (asbd->mChannelsPerFrame > 0) channels = [NSString stringWithFormat:@"%u ch", (unsigned int)asbd->mChannelsPerFrame];
+                    }
+                }
+            }
+            if (audioTrack.estimatedDataRate > 0) {
+                bitrate = [NSString stringWithFormat:@"%.0f kbps", audioTrack.estimatedDataRate / 1000.0];
+            }
+        }
+    }
+
+    // 2. Fall back to AVPlayerItemAccessLog for live streaming bitrate (HLS/DASH)
+    if (!bitrate && item.accessLog.events.count > 0) {
+        AVPlayerItemAccessLogEvent *ev = item.accessLog.events.lastObject;
+        double bps = ev.indicatedBitrate > 0 ? ev.indicatedBitrate : ev.observedBitrate;
+        if (bps > 0 && isfinite(bps)) {
+            bitrate = [NSString stringWithFormat:@"%.0f kbps", bps / 1000.0];
+        }
+    }
+
+    // 3. Duration + fallback average bitrate for local cached files
+    double durSec = 0;
+    if (item && CMTIME_IS_NUMERIC(item.duration)) {
+        durSec = CMTimeGetSeconds(item.duration);
+        if (durSec > 0 && isfinite(durSec)) {
+            int mins = (int)(durSec / 60.0);
+            int secs = (int)fmod(durSec, 60.0);
+            durationStr = [NSString stringWithFormat:@"%d:%02d", mins, secs];
+        }
+    }
+    if (!bitrate && _lastPlayedFromCache && durSec > 1.0 && _lastStreamURL) {
+        NSURL *cached = [[BCCacheManager shared] cachedFileURLForStreamURL:_lastStreamURL];
+        if (cached) {
+            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:cached.path error:nil];
+            unsigned long long sz = [attrs fileSize];
+            if (sz > 0) {
+                double kbps = ((double)sz * 8.0) / durSec / 1000.0;
+                bitrate = [NSString stringWithFormat:@"%.0f kbps (avg)", kbps];
+            }
+        }
+    }
+
+    // 4. Container / file type
+    NSString *ext = _lastStreamURL.pathExtension.uppercaseString;
+    if (ext.length == 0 || ext.length > 5) {
+        ext = _activeTrack.formatLabel.length > 0 ? _activeTrack.formatLabel : @"—";
+    }
+    info[@"container"]   = ext ?: @"—";
+    info[@"codec"]       = codec ?: (_activeTrack.formatLabel.length > 0 ? _activeTrack.formatLabel : @"—");
+    info[@"sampleRate"]  = sampleRate ?: @"—";
+    info[@"bitDepth"]    = bitDepth ?: @"—";
+    info[@"channels"]    = channels ?: @"—";
+    info[@"bitrate"]     = bitrate ?: @"Buffering…";
+    info[@"duration"]    = durationStr ?: @"—";
+    return info;
+}
+
 @end
 
 #pragma mark - SGRMiniPlayer Hooks (Verified Signatures)
@@ -1534,7 +1718,13 @@ static void BCInstallHooks(void) {
 }
 
 - (void)closeTapped {
-    [self dismissViewControllerAnimated:YES completion:nil];
+    if (self.navigationController && self.navigationController.viewControllers.count > 1) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else if (self.navigationController) {
+        [self.navigationController dismissViewControllerAnimated:YES completion:nil];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
 }
 
 - (void)autoResolveToggled:(UISwitch *)sender {
@@ -1789,6 +1979,7 @@ static void BCInstallHooks(void) {
             cell.accessoryView = [self healthDotWithColor:[UIColor systemGrayColor]];
         }
         cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.showsReorderControl = YES;
     }
     return cell;
 }
@@ -1803,18 +1994,44 @@ static void BCInstallHooks(void) {
         return;
     }
     if (!_showingSearch && indexPath.section == 0 && indexPath.row == 4) {
-        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
-        BCTrack *t = engine.activeTrack;
-        NSString *host = engine.lastStreamURL.host ?: @"(none)";
-        NSString *source = engine.lastPlayedFromCache ? @"Local Disk Cache" : @"Live Stream";
-        NSString *fmt = t.formatLabel.length > 0 ? t.formatLabel : @"Unknown";
-        NSString *fallback = engine.lastFallbackReason.length > 0 ? engine.lastFallbackReason : @"None";
-        NSString *msg = [NSString stringWithFormat:@"Track: %@\nAddon: %@\nFormat: %@\nSource: %@\nHost: %@\nLast fallback: %@",
-                         t.title ?: @"Unknown", t.addon.name ?: @"BitChord", fmt, source, host, fallback];
+        NSString *(^buildMsg)(void) = ^NSString * {
+            BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+            BCTrack *t = engine.activeTrack;
+            NSString *host = engine.lastStreamURL.host ?: @"(none)";
+            NSString *source = engine.lastPlayedFromCache ? @"Local Disk Cache" : @"Live Stream";
+            NSString *fmt = t.formatLabel.length > 0 ? t.formatLabel : @"Unknown";
+            NSString *fallback = engine.lastFallbackReason.length > 0 ? engine.lastFallbackReason : @"None";
+            NSDictionary<NSString *, NSString *> *d = [engine currentAudioDetails];
+            return [NSString stringWithFormat:
+                    @"Track: %@\nAddon: %@\n\nFile / Container: %@\nCodec: %@\nBitrate: %@\nSample Rate: %@\nBit Depth: %@\nChannels: %@\nDuration: %@\n\nDelivery: %@\nHost: %@\nLast fallback: %@",
+                    t.title ?: @"Unknown",
+                    t.addon.name ?: @"BitChord",
+                    d[@"container"] ?: fmt,
+                    d[@"codec"] ?: fmt,
+                    d[@"bitrate"] ?: @"—",
+                    d[@"sampleRate"] ?: @"—",
+                    d[@"bitDepth"] ?: @"—",
+                    d[@"channels"] ?: @"—",
+                    d[@"duration"] ?: @"—",
+                    source,
+                    host,
+                    fallback];
+        };
         UIAlertController *info = [UIAlertController alertControllerWithTitle:@"Stream Info"
-                                                                      message:msg
+                                                                      message:buildMsg()
                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [info addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        __weak UIAlertController *weakInfo = info;
+        NSTimer *liveTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+            UIAlertController *strongInfo = weakInfo;
+            if (!strongInfo || !strongInfo.presentingViewController) {
+                [timer invalidate];
+                return;
+            }
+            strongInfo.message = buildMsg();
+        }];
+        [info addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [liveTimer invalidate];
+        }]];
         [self presentViewController:info animated:YES completion:nil];
         return;
     }
@@ -1854,8 +2071,19 @@ static void BCInstallHooks(void) {
     return !_showingSearch && indexPath.section == 1;
 }
 
+- (NSIndexPath *)tableView:(UITableView *)tableView targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)sourceIndexPath toProposedIndexPath:(NSIndexPath *)proposedDestinationIndexPath {
+    // Keep dragged addon rows strictly inside section 1 (Configured Addons).
+    if (proposedDestinationIndexPath.section != 1) {
+        NSInteger row = proposedDestinationIndexPath.section < 1 ? 0 : MAX(0, (NSInteger)_manifestURLs.count - 1);
+        return [NSIndexPath indexPathForRow:row inSection:1];
+    }
+    return proposedDestinationIndexPath;
+}
+
 - (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath toIndexPath:(NSIndexPath *)destinationIndexPath {
     if (_showingSearch || sourceIndexPath.section != 1 || destinationIndexPath.section != 1) return;
+    if (sourceIndexPath.row == destinationIndexPath.row) return;
+    if (sourceIndexPath.row >= (NSInteger)_manifestURLs.count || destinationIndexPath.row >= (NSInteger)_manifestURLs.count) return;
     NSString *moved = _manifestURLs[sourceIndexPath.row];
     [_manifestURLs removeObjectAtIndex:sourceIndexPath.row];
     [_manifestURLs insertObject:moved atIndex:destinationIndexPath.row];
@@ -1974,9 +2202,8 @@ static UITableViewCell *BCHook_cellForRow(id self, SEL _cmd, UITableView *tv, NS
             UIView *card = [[UIView alloc] init];
             card.tag = 101;
             card.backgroundColor = [UIColor colorWithWhite:0.11 alpha:0.95];
-            card.layer.cornerRadius = 22.0;
-            card.layer.borderWidth = 0.5;
-            card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+            card.layer.cornerRadius = 26.0;
+            card.layer.borderWidth = 0.0;
             card.translatesAutoresizingMaskIntoConstraints = NO;
             [cell.contentView addSubview:card];
 
@@ -2023,10 +2250,10 @@ static UITableViewCell *BCHook_cellForRow(id self, SEL _cmd, UITableView *tv, NS
             [card addSubview:chev];
 
             [NSLayoutConstraint activateConstraints:@[
-                [card.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:2.0],
-                [card.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-2.0],
-                [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
-                [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+                [card.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:0.0],
+                [card.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:0.0],
+                [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:0.0],
+                [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:0.0],
 
                 [iconBox.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
                 [iconBox.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
@@ -2187,6 +2414,7 @@ static void BCTweakInit(void) {
     void (^installAll)(NSNotification *) = ^(NSNotification *note) {
         BCInstallHooks();
         BCInstallSettingsHook();
+        [[BCClient shared] prewarmEnabledAddons];
     };
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidFinishLaunchingNotification

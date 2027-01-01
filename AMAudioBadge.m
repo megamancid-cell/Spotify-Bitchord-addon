@@ -288,13 +288,70 @@ static UIViewController *AMTopViewController(void) {
            ? @"Bit-accurate lossless audio stream."
            : @"Lossy compressed audio stream.");
 
-    NSString *msg = [NSString stringWithFormat:@"%@\n\nTrack: %@\nCodec: %@\nSource: %@\nDelivery: %@\nHost: %@",
-                     note, st.trackTitle ?: @"Unknown", fmt, src, delivery, host];
+    NSDictionary *details = nil;
+    Class engineCls = NSClassFromString(@"BCPlaybackEngine");
+    if (engineCls) {
+        id engine = AMSafeObjCall(engineCls, @"shared");
+        id d = AMSafeObjCall(engine, @"currentAudioDetails");
+        if ([d isKindOfClass:[NSDictionary class]]) {
+            details = (NSDictionary *)d;
+        }
+    }
+
+    NSString *msg = nil;
+    if (details) {
+        msg = [NSString stringWithFormat:
+               @"%@\n\nTrack: %@\nFile / Container: %@\nCodec: %@\nBitrate: %@\nSample Rate: %@\nBit Depth: %@\nChannels: %@\nDuration: %@\n\nSource: %@\nDelivery: %@\nHost: %@",
+               note,
+               st.trackTitle ?: @"Unknown",
+               details[@"container"] ?: fmt,
+               details[@"codec"] ?: fmt,
+               details[@"bitrate"] ?: @"—",
+               details[@"sampleRate"] ?: @"—",
+               details[@"bitDepth"] ?: @"—",
+               details[@"channels"] ?: @"—",
+               details[@"duration"] ?: @"—",
+               src,
+               delivery,
+               host];
+    } else {
+        msg = [NSString stringWithFormat:@"%@\n\nTrack: %@\nCodec: %@\nSource: %@\nDelivery: %@\nHost: %@",
+               note, st.trackTitle ?: @"Unknown", fmt, src, delivery, host];
+    }
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:st.tierTitle ?: @"Audio Quality"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleDefault handler:nil]];
+    __weak UIAlertController *weakSheet = sheet;
+    NSTimer *liveTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        UIAlertController *strongSheet = weakSheet;
+        if (!strongSheet || !strongSheet.presentingViewController) {
+            [timer invalidate];
+            return;
+        }
+        AMAudioState *live = AMCurrentAudioState();
+        if (!live.addonActive) return;
+        NSString *liveDel = live.fromCache ? @"Local Disk Cache" : @"Live Stream";
+        NSString *liveFmt = live.format.length > 0 ? live.format : @"Unknown";
+        NSString *liveSrc = live.sourceName.length > 0 ? live.sourceName : @"BitChord Addon";
+        NSString *liveHost = live.hostName.length > 0 ? live.hostName : @"—";
+        NSString *liveNote = live.isHiRes
+            ? @"Hi-Res uncompressed or lossless container."
+            : (live.isLossless ? @"Bit-accurate lossless audio stream." : @"Lossy compressed audio stream.");
+        Class cls = NSClassFromString(@"BCPlaybackEngine");
+        id d = cls ? AMSafeObjCall(AMSafeObjCall(cls, @"shared"), @"currentAudioDetails") : nil;
+        if ([d isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *ld = (NSDictionary *)d;
+            strongSheet.message = [NSString stringWithFormat:
+                @"%@\n\nTrack: %@\nFile / Container: %@\nCodec: %@\nBitrate: %@\nSample Rate: %@\nBit Depth: %@\nChannels: %@\nDuration: %@\n\nSource: %@\nDelivery: %@\nHost: %@",
+                liveNote, live.trackTitle ?: @"Unknown", ld[@"container"] ?: liveFmt, ld[@"codec"] ?: liveFmt,
+                ld[@"bitrate"] ?: @"—", ld[@"sampleRate"] ?: @"—", ld[@"bitDepth"] ?: @"—",
+                ld[@"channels"] ?: @"—", ld[@"duration"] ?: @"—", liveSrc, liveDel, liveHost];
+        }
+    }];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [liveTimer invalidate];
+    }]];
     [AMTopViewController() presentViewController:sheet animated:YES completion:nil];
 }
 @end
@@ -634,9 +691,8 @@ static UITableViewCell *AMHook_cellForRow(id self, SEL _cmd, UITableView *tv, NS
             UIView *card = [[UIView alloc] init];
             card.tag = 101;
             card.backgroundColor = [UIColor colorWithWhite:0.11 alpha:0.95];
-            card.layer.cornerRadius = 22.0;
-            card.layer.borderWidth = 0.5;
-            card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+            card.layer.cornerRadius = 26.0;
+            card.layer.borderWidth = 0.0;
             card.translatesAutoresizingMaskIntoConstraints = NO;
             [cell.contentView addSubview:card];
 
@@ -683,10 +739,10 @@ static UITableViewCell *AMHook_cellForRow(id self, SEL _cmd, UITableView *tv, NS
             [card addSubview:chev];
 
             [NSLayoutConstraint activateConstraints:@[
-                [card.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:2.0],
-                [card.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-2.0],
-                [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
-                [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+                [card.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:0.0],
+                [card.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:0.0],
+                [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:0.0],
+                [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:0.0],
 
                 [iconBox.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
                 [iconBox.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
