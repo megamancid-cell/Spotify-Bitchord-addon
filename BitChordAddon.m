@@ -59,6 +59,20 @@ static void BCSetLosslessFirstEnabled(BOOL enabled) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBCLosslessFirstKey];
 }
 
+static NSString *const kBCCrossfadeEnabledKey = @"bc_crossfade_enabled";
+
+static BOOL BCIsCrossfadeEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kBCCrossfadeEnabledKey] == nil) {
+        return YES; // Default ON for smooth AutoMix-style blends
+    }
+    return [ud boolForKey:kBCCrossfadeEnabledKey];
+}
+
+static void BCSetCrossfadeEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBCCrossfadeEnabledKey];
+}
+
 static NSInteger BCPreferredQuality(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:kBCPreferredQualityKey] == nil) {
@@ -763,12 +777,84 @@ static NSUInteger gBCWatchdogGen = 0;
 static IMP gBCOrigMiniDidMove = NULL;
 static IMP gBCOrigMiniStateChanged = NULL;
 static NSString *const kBCLastDebugStepKey = @"bc_last_debug_step";
+static NSString *gBCLastResolvedKey = nil;
+static NSMutableDictionary<NSString *, NSDictionary *> *gBCPreresolvedByKey = nil;
+static id BCLiveCommandsInstance(void);
+
+static NSMutableArray<NSString *> *gBCLogLines = nil;
+static dispatch_queue_t gBCLogQueue = nil;
+static NSString *BCLogFilePath(void) {
+    static NSString *p = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        p = [caches stringByAppendingPathComponent:@"BitChordLog.txt"];
+    });
+    return p;
+}
+
+static void BCLogEnsureInit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gBCLogQueue = dispatch_queue_create("com.bitchord.log", DISPATCH_QUEUE_SERIAL);
+        gBCLogLines = [NSMutableArray array];
+        NSString *existing = [NSString stringWithContentsOfFile:BCLogFilePath() encoding:NSUTF8StringEncoding error:nil];
+        if (existing.length > 0) {
+            NSArray<NSString *> *parts = [existing componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+            for (NSString *line in parts) {
+                if (line.length > 0) [gBCLogLines addObject:line];
+            }
+            if (gBCLogLines.count > 150) {
+                [gBCLogLines removeObjectsInRange:NSMakeRange(0, gBCLogLines.count - 150)];
+            }
+        }
+    });
+}
+
+static void BCLogEvent(NSString *msg) {
+    if (msg.length == 0) return;
+    BCLogEnsureInit();
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t fmtOnce;
+    dispatch_once(&fmtOnce, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"HH:mm:ss.SSS";
+    });
+    NSString *ts = [fmt stringFromDate:[NSDate date]];
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", ts, msg];
+    NSLog(@"[BitChordAddon] %@", line);
+    dispatch_async(gBCLogQueue, ^{
+        [gBCLogLines addObject:line];
+        if (gBCLogLines.count > 150) {
+            [gBCLogLines removeObjectsInRange:NSMakeRange(0, gBCLogLines.count - 150)];
+        }
+        NSString *joined = [gBCLogLines componentsJoinedByString:@"\n"];
+        [joined writeToFile:BCLogFilePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    });
+}
+
+static NSString *BCLogReadAll(void) {
+    BCLogEnsureInit();
+    __block NSString *out = nil;
+    dispatch_sync(gBCLogQueue, ^{
+        out = gBCLogLines.count > 0 ? [gBCLogLines componentsJoinedByString:@"\n"] : @"(No events logged yet)";
+    });
+    return out;
+}
+
+static void BCLogClear(void) {
+    BCLogEnsureInit();
+    dispatch_async(gBCLogQueue, ^{
+        [gBCLogLines removeAllObjects];
+        [[NSFileManager defaultManager] removeItemAtPath:BCLogFilePath() error:nil];
+    });
+}
 
 static void BCDebugStep(NSString *step) {
     if (!step) return;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setObject:step forKey:kBCLastDebugStepKey];
-    NSLog(@"[BitChordAddon] STEP: %@", step);
+    BCLogEvent(step);
 }
 
 static NSString *BCLastDebugStep(void) {
@@ -810,6 +896,9 @@ static IMP gBCOrigShowChanged = NULL;
     BOOL _spotifyNativePaused;
     double _pendingSeekTarget;
     NSTimeInterval _pendingSeekAt;
+    AVPlayer *_fadeOutPlayer;
+    NSTimer *_crossfadeTimer;
+    NSUInteger _crossfadeStartedForGen;
 }
 
 + (instancetype)shared {
@@ -887,8 +976,29 @@ static IMP gBCOrigShowChanged = NULL;
     cc.previousTrackCommand.enabled = enabled;
 }
 
+static NSString *BCSpotifyCurrentArtworkURLString(void) {
+    Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+    if (!storeCls || ![storeCls respondsToSelector:@selector(shared)]) return nil;
+    id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
+    SEL nowSel = NSSelectorFromString(@"now");
+    if (!store || ![store respondsToSelector:nowSel]) return nil;
+    id now = ((id (*)(id, SEL))objc_msgSend)(store, nowSel);
+    SEL trackSel = NSSelectorFromString(@"track");
+    if (!now || ![now respondsToSelector:trackSel]) return nil;
+    id spTrack = ((id (*)(id, SEL))objc_msgSend)(now, trackSel);
+    SEL imgSel = NSSelectorFromString(@"imageURL");
+    if (!spTrack || ![spTrack respondsToSelector:imgSel]) return nil;
+    id imgVal = ((id (*)(id, SEL))objc_msgSend)(spTrack, imgSel);
+    if ([imgVal isKindOfClass:[NSURL class]]) return ((NSURL *)imgVal).absoluteString;
+    if ([imgVal isKindOfClass:[NSString class]]) return (NSString *)imgVal;
+    return nil;
+}
+
 - (void)fetchArtworkIfNeededForTrack:(BCTrack *)track {
     NSString *artURLString = track.artworkURL;
+    if (artURLString.length == 0) {
+        artURLString = BCSpotifyCurrentArtworkURLString();
+    }
     if (artURLString.length == 0) {
         _cachedArtwork = nil;
         _cachedArtworkURL = nil;
@@ -958,12 +1068,150 @@ static IMP gBCOrigShowChanged = NULL;
 }
 
 - (void)advanceToNextTrackFromEnd {
-    id mini = gBCActiveMiniPlayer;
     [self stop];
+    id live = BCLiveCommandsInstance();
+    SEL nextSel = NSSelectorFromString(@"next");
+    if (live && [live respondsToSelector:nextSel]) {
+        @try {
+            BCDebugStep(@"17_end_live_next");
+            ((void (*)(id, SEL))objc_msgSend)(live, nextSel);
+            // Also make sure playback resumes if native Spotify was explicitly paused for the finished track.
+            SEL setPausedSel = NSSelectorFromString(@"setPaused:");
+            if (gBCOrigLiveSetPaused) {
+                ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, NO);
+            } else if ([live respondsToSelector:setPausedSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(live, setPausedSel, NO);
+            }
+            return;
+        } @catch (NSException *ex) {
+            NSLog(@"[BitChordAddon] advanceToNextTrackFromEnd live exception: %@", ex);
+        }
+    }
+    id mini = gBCActiveMiniPlayer;
     if (mini && gBCOrigRunCommand) {
+        BCDebugStep(@"17_end_mini_next");
         ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
             mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 1, ^{});
     }
+}
+
+- (void)cancelCrossfade {
+    if (_crossfadeTimer) {
+        [_crossfadeTimer invalidate];
+        _crossfadeTimer = nil;
+    }
+    if (_fadeOutPlayer) {
+        @try {
+            [_fadeOutPlayer pause];
+            [_fadeOutPlayer replaceCurrentItemWithPlayerItem:nil];
+        } @catch (NSException *ex) {}
+        _fadeOutPlayer = nil;
+    }
+    if (_player && _player.volume < 0.99f) {
+        _player.volume = 1.0f;
+    }
+}
+
+- (void)startEqualPowerCrossfadeWithDuration:(NSTimeInterval)duration {
+    if (_crossfadeTimer) {
+        [_crossfadeTimer invalidate];
+        _crossfadeTimer = nil;
+    }
+    const NSInteger steps = 20;
+    const NSTimeInterval stepInterval = duration / (double)steps;
+    __block NSInteger step = 0;
+    __weak typeof(self) weakSelf = self;
+    _crossfadeTimer = [NSTimer scheduledTimerWithTimeInterval:stepInterval repeats:YES block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive) {
+            [timer invalidate];
+            return;
+        }
+        step++;
+        float t = (float)MIN(step, steps) / (float)steps;
+        float outVol = cosf(t * (float)M_PI_2);
+        float inVol  = sinf(t * (float)M_PI_2);
+        if (s->_fadeOutPlayer) s->_fadeOutPlayer.volume = outVol;
+        if (s->_player) s->_player.volume = inVol;
+        if (step >= steps) {
+            [timer invalidate];
+            s->_crossfadeTimer = nil;
+            if (s->_fadeOutPlayer) {
+                @try {
+                    [s->_fadeOutPlayer pause];
+                    [s->_fadeOutPlayer replaceCurrentItemWithPlayerItem:nil];
+                } @catch (NSException *ex) {}
+                s->_fadeOutPlayer = nil;
+            }
+            if (s->_player) s->_player.volume = 1.0f;
+        }
+    }];
+}
+
+- (void)checkAutoMixCrossfadeIfNeeded {
+    if (!BCIsCrossfadeEnabled() || !_isAddonActive || _isPaused || !_player) return;
+    if (_crossfadeStartedForGen == gBCWatchdogGen) return;
+    AVPlayerItem *item = _player.currentItem;
+    if (!item || item.status != AVPlayerItemStatusReadyToPlay) return;
+    double dur = CMTIME_IS_NUMERIC(item.duration) ? CMTimeGetSeconds(item.duration) : 0.0;
+    double cur = CMTIME_IS_NUMERIC(item.currentTime) ? CMTimeGetSeconds(item.currentTime) : 0.0;
+    if (!isfinite(dur) || !isfinite(cur) || dur < 20.0) return;
+    double remaining = dur - cur;
+    if (remaining > 5.5 || remaining < 0.5) return;
+
+    Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+    if (!storeCls || ![storeCls respondsToSelector:@selector(shared)]) return;
+    id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
+    if (!store || ![store respondsToSelector:NSSelectorFromString(@"now")]) return;
+    id now = ((id (*)(id, SEL))objc_msgSend)(store, NSSelectorFromString(@"now"));
+    if (!now || ![now respondsToSelector:NSSelectorFromString(@"ahead")]) return;
+    id aheadObj = ((id (*)(id, SEL))objc_msgSend)(now, NSSelectorFromString(@"ahead"));
+    if (![aheadObj isKindOfClass:[NSArray class]]) return;
+    id nextSP = [(NSArray *)aheadObj firstObject];
+    if (!nextSP) return;
+    id (*msgObj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    NSString *uri = [nextSP respondsToSelector:@selector(uri)] ? msgObj(nextSP, @selector(uri)) : nil;
+    NSString *title = [nextSP respondsToSelector:@selector(title)] ? msgObj(nextSP, @selector(title)) : nil;
+    NSString *artist = [nextSP respondsToSelector:NSSelectorFromString(@"artistLine")] ? msgObj(nextSP, NSSelectorFromString(@"artistLine")) : nil;
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
+    NSString *safeArtist = [artist isKindOfClass:[NSString class]] ? artist : @"";
+    NSString *nextKey = ([uri isKindOfClass:[NSString class]] && uri.length > 0)
+        ? uri
+        : [NSString stringWithFormat:@"%@|%@", title, safeArtist];
+
+    NSDictionary *ready = gBCPreresolvedByKey[nextKey];
+    if (!ready) return;
+    BCTrack *nextTrack = ready[@"track"];
+    NSURL *nextURL = ready[@"url"];
+    if (!nextTrack || !nextURL) return;
+
+    _crossfadeStartedForGen = gBCWatchdogGen;
+    [gBCPreresolvedByKey removeObjectForKey:nextKey];
+    gBCLastResolvedKey = [nextKey copy];
+    BCDebugStep(@"18_automix_crossfade");
+
+    // Hand off outgoing AVPlayer to _fadeOutPlayer and start incoming lossless stream at 0.0 volume.
+    [self cancelCrossfade];
+    _fadeOutPlayer = _player;
+    _player = nil;
+
+    // Advance Spotify's native UI while keeping native audio explicitly paused.
+    id live = BCLiveCommandsInstance();
+    if (live && [live respondsToSelector:NSSelectorFromString(@"next")]) {
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(live, NSSelectorFromString(@"next"));
+            SEL setPausedSel = NSSelectorFromString(@"setPaused:");
+            if (gBCOrigLiveSetPaused) {
+                ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, YES);
+            }
+        } @catch (NSException *ex) {}
+    }
+
+    [self playTrack:nextTrack streamURL:nextURL];
+    if (_player) {
+        _player.volume = 0.0f;
+    }
+    [self startEqualPowerCrossfadeWithDuration:MIN(5.0, MAX(2.0, remaining))];
 }
 
 - (void)installTimeAndFailureObserversForItem:(AVPlayerItem *)item {
@@ -990,6 +1238,8 @@ static IMP gBCOrigShowChanged = NULL;
         __strong typeof(weakSelf) s = weakSelf;
         if (s && s.isAddonActive) {
             [s updateSystemNowPlayingInfo];
+            [s syncMiniPlayerUI];
+            [s checkAutoMixCrossfadeIfNeeded];
         }
     }];
     _failObserver = [[NSNotificationCenter defaultCenter]
@@ -1162,7 +1412,7 @@ static id BCLiveCommandsInstance(void) {
         return;
     }
 
-    BCDebugStep(@"03_playTrack_enter");
+    BCDebugStep([NSString stringWithFormat:@"03_play:%@ (%@) from %@", track.title ?: @"?", track.formatLabel ?: @"?", track.addon.name ?: @"?"]);
     [self pauseSpotifyNativeIfNeeded];
 
     BCDebugStep(@"05_audioSession_start");
@@ -1178,6 +1428,7 @@ static id BCLiveCommandsInstance(void) {
     NSURL *playbackURL = cachedURL ?: streamURL;
     _lastStreamURL = streamURL;
     _lastPlayedFromCache = (cachedURL != nil);
+    BCLogEvent([NSString stringWithFormat:@"cache=%@ url=%@", _lastPlayedFromCache ? @"HIT" : @"MISS", streamURL.host ?: @"?"]);
     if (!cachedURL) {
         [[BCCacheManager shared] cacheStreamURLInBackground:streamURL];
     }
@@ -1195,9 +1446,28 @@ static id BCLiveCommandsInstance(void) {
         [_player replaceCurrentItemWithPlayerItem:item];
     }
 
+    // Capture Spotify's real native position BEFORE setting _isAddonActive = YES
+    // (otherwise our own SGNowPlayingStore -position hook returns 0.0).
+    double initialHandoffPos = 0.0;
+    if (!BCIsLosslessFirstEnabled()) {
+        Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+        if (storeCls && [storeCls respondsToSelector:@selector(shared)]) {
+            id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
+            SEL posSel = NSSelectorFromString(@"position");
+            if (store && [store respondsToSelector:posSel]) {
+                double spPos = ((double (*)(id, SEL))objc_msgSend)(store, posSel);
+                if (spPos > 1.5 && spPos < 15.0 && isfinite(spPos)) {
+                    initialHandoffPos = spPos;
+                }
+            }
+        }
+    }
+
     _activeTrack = track;
     _isAddonActive = YES;
     _isPaused = NO;
+    _pendingSeekTarget = 0;
+    _pendingSeekAt = 0;
     BCDebugStep(@"08_observers");
     [self installAudioSessionObserversIfNeeded];
     BCDebugStep(@"09_remote_cmds");
@@ -1211,25 +1481,49 @@ static id BCLiveCommandsInstance(void) {
     [self installTimeAndFailureObserversForItem:item];
     BCDebugStep(@"11_artwork");
     [self fetchArtworkIfNeededForTrack:track];
-    // Sync start position with Spotify if it already played 1.0–12.0s while resolving, so handoff feels seamless.
-    Class storeCls = NSClassFromString(@"SGNowPlayingStore");
-    if (storeCls && [storeCls respondsToSelector:@selector(shared)]) {
-        id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
-        SEL posSel = NSSelectorFromString(@"position");
-        if (store && [store respondsToSelector:posSel]) {
-            double spPos = ((double (*)(id, SEL))objc_msgSend)(store, posSel);
-            if (spPos > 1.0 && spPos < 12.0 && isfinite(spPos)) {
-                _pendingSeekTarget = spPos;
-                _pendingSeekAt = [[NSDate date] timeIntervalSince1970];
-                CMTime tol = CMTimeMakeWithSeconds(0.5, 600);
-                [_player seekToTime:CMTimeMakeWithSeconds(spPos, 600)
-                    toleranceBefore:tol
-                     toleranceAfter:tol];
-            }
-        }
-    }
     BCDebugStep(@"12_avplayer_play");
     [_player play];
+
+    // Apply handoff seek only once the AVPlayerItem reaches readyToPlay so progressive HTTP FLAC
+    // doesn't ignore the seek and snap back to 0:01.
+    if (initialHandoffPos > 1.5) {
+        _pendingSeekTarget = initialHandoffPos;
+        _pendingSeekAt = [[NSDate date] timeIntervalSince1970];
+        NSUInteger seekGen = gBCWatchdogGen + 1;
+        __weak typeof(self) weakSeekSelf = self;
+        __block void (^tryHandoffSeek)(NSInteger) = nil;
+        __block __weak void (^weakTrySeek)(NSInteger) = nil;
+        tryHandoffSeek = ^(NSInteger attemptsLeft) {
+            __strong typeof(weakSeekSelf) s = weakSeekSelf;
+            if (!s || !s.isAddonActive || gBCWatchdogGen != seekGen) return;
+            AVPlayerItem *cur = s.player.currentItem;
+            if (cur && cur.status == AVPlayerItemStatusReadyToPlay) {
+                CMTime tol = CMTimeMakeWithSeconds(0.5, 600);
+                [s.player seekToTime:CMTimeMakeWithSeconds(initialHandoffPos, 600)
+                     toleranceBefore:tol
+                      toleranceAfter:tol
+                   completionHandler:^(BOOL finished) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSeekSelf) ss = weakSeekSelf;
+                        if (!ss || gBCWatchdogGen != seekGen) return;
+                        ss->_pendingSeekAt = 0;
+                        [ss updateSystemNowPlayingInfo];
+                    });
+                }];
+                return;
+            }
+            if (attemptsLeft > 0) {
+                void (^nextBlock)(NSInteger) = weakTrySeek;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (nextBlock) nextBlock(attemptsLeft - 1);
+                });
+            } else {
+                s->_pendingSeekAt = 0;
+            }
+        };
+        weakTrySeek = tryHandoffSeek;
+        tryHandoffSeek(15);
+    }
 
     // Startup stall watchdog: if the stream hangs at 0:00 or fails to become ready in 6s,
     // delete a corrupt local cache file (if used) and cleanly fall back to native Spotify.
@@ -1357,6 +1651,7 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
         return;
     }
     gBCWatchdogGen++;
+    [self cancelCrossfade];
     if (_timeObserver && _player) {
         @try {
             [_player removeTimeObserver:_timeObserver];
@@ -1389,6 +1684,8 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
     _isAddonActive = NO;
     _isPaused = YES;
     _spotifyNativePaused = NO;
+    _pendingSeekAt = 0;
+    _pendingSeekTarget = 0;
     if (_remoteCommandsInstalled) {
         @try {
             [self setRemoteCommandsEnabled:NO];
@@ -1711,40 +2008,144 @@ static void BCHook_liveSetPaused(id self, SEL _cmd, BOOL paused) {
 
 #pragma mark - Auto-Resolver (Hooks SGNowPlayingStore -show:changed:)
 
-static NSString *gBCLastResolvedKey = nil;
-static NSMutableDictionary<NSString *, NSDictionary *> *gBCPreresolvedByKey = nil;
+// (gBCLastResolvedKey & gBCPreresolvedByKey declared near top)
 static NSMutableSet<NSString *> *gBCPreresolveInFlight = nil;
 static BOOL gBCLosslessFirstPausedForKey = NO;
+
+static NSString *BCCleanTitleForSearch(NSString *rawTitle) {
+    if (rawTitle.length == 0) return @"";
+    NSString *s = [rawTitle copy];
+    // Strip parenthetical/bracketed feat., with, explicit, remaster tags
+    NSArray<NSString *> *patterns = @[
+        @"\\s*[\\(\\[](?:feat\\.?|ft\\.?|with|explicit|clean|bonus(?:\\s+track)?|deluxe|remaster(?:ed)?[^)\\]]*|radio\\s+edit|album\\s+version)[\\)\\]]",
+        @"\\s*-\\s*(?:from\\s+[\"']?.*|remaster(?:ed)?.*|single\\s+version|radio\\s+edit|bonus\\s+track|explicit|clean)$",
+    ];
+    for (NSString *pat in patterns) {
+        NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:pat options:NSRegularExpressionCaseInsensitive error:nil];
+        if (rx) {
+            s = [rx stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+        }
+    }
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return s.length > 0 ? s : rawTitle;
+}
+
+static NSString *BCPrimaryArtistForSearch(NSString *rawArtist) {
+    if (rawArtist.length == 0) return @"";
+    NSString *s = [rawArtist copy];
+    for (NSString *sep in @[ @",", @"&", @" feat.", @" ft.", @" x ", @" X " ]) {
+        NSRange r = [s rangeOfString:sep options:NSCaseInsensitiveSearch];
+        if (r.location != NSNotFound && r.location > 0) {
+            s = [s substringToIndex:r.location];
+        }
+    }
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static NSString *BCNormalizeForMatch(NSString *s) {
+    if (s.length == 0) return @"";
+    NSString *low = [s.lowercaseString stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:[NSLocale currentLocale]];
+    NSMutableString *out = [NSMutableString stringWithCapacity:low.length];
+    NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+    BOOL lastSpace = YES;
+    for (NSUInteger i = 0; i < low.length; i++) {
+        unichar c = [low characterAtIndex:i];
+        if ([alnum characterIsMember:c]) {
+            [out appendFormat:@"%C", c];
+            lastSpace = NO;
+        } else if (!lastSpace) {
+            [out appendString:@" "];
+            lastSpace = YES;
+        }
+    }
+    return [out stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+}
+
+static NSString *BCBuildSearchQuery(NSString *rawTitle, NSString *rawArtist) {
+    NSString *t = BCCleanTitleForSearch(rawTitle);
+    NSString *a = BCPrimaryArtistForSearch(rawArtist);
+    if (a.length > 0) return [NSString stringWithFormat:@"%@ %@", t, a];
+    return t;
+}
+
+static BCTrack *BCBestMatchingTrack(NSArray<BCTrack *> *tracks, NSString *rawTitle, NSString *rawArtist) {
+    if (tracks.count == 0) return nil;
+    if (tracks.count == 1) return tracks.firstObject;
+
+    NSString *wantTitle = BCNormalizeForMatch(BCCleanTitleForSearch(rawTitle));
+    NSString *wantArtist = BCNormalizeForMatch(BCPrimaryArtistForSearch(rawArtist));
+    NSString *rawTitleLow = rawTitle.lowercaseString ?: @"";
+
+    NSArray<NSString *> *badTokens = @[
+        @"instrumental", @"karaoke", @"slowed", @"reverb", @"sped up",
+        @"nightcore", @"8d", @"acapella", @"tribute", @"cover", @"live", @"remix"
+    ];
+
+    BCTrack *best = nil;
+    NSInteger bestScore = NSIntegerMin;
+    for (BCTrack *cand in tracks) {
+        NSString *ct = BCNormalizeForMatch(cand.title ?: @"");
+        NSString *cc = BCNormalizeForMatch(BCCleanTitleForSearch(cand.title ?: @""));
+        NSString *ca = BCNormalizeForMatch(cand.artist ?: @"");
+        NSString *candLow = (cand.title ?: @"").lowercaseString;
+
+        NSInteger score = 0;
+        if (wantTitle.length > 0) {
+            if ([ct isEqualToString:wantTitle] || [cc isEqualToString:wantTitle]) score += 100;
+            else if ([ct containsString:wantTitle] || [wantTitle containsString:cc]) score += 55;
+            else score -= 30;
+        }
+        if (wantArtist.length > 0 && ca.length > 0) {
+            if ([ca containsString:wantArtist] || [wantArtist containsString:ca]) score += 60;
+            else score -= 20;
+        }
+        NSString *fmt = (cand.formatLabel ?: @"").uppercaseString;
+        if ([fmt containsString:@"FLAC"] || [fmt containsString:@"ALAC"] ||
+            [fmt containsString:@"WAV"] || [fmt containsString:@"AIFF"]) {
+            score += 20;
+        }
+        for (NSString *tok in badTokens) {
+            if ([candLow containsString:tok] && ![rawTitleLow containsString:tok]) {
+                score -= 80;
+            }
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = cand;
+        }
+    }
+    return best ?: tracks.firstObject;
+}
 
 static void BCPreresolveEnsureMaps(void) {
     if (!gBCPreresolvedByKey) gBCPreresolvedByKey = [NSMutableDictionary dictionary];
     if (!gBCPreresolveInFlight) gBCPreresolveInFlight = [NSMutableSet set];
 }
 
-static void BCPreresolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *query) {
+static void BCPreresolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *title, NSString *artist, NSString *query) {
     if (!BCIsAutoResolveEnabled() || idx >= manifestURLs.count) {
         [gBCPreresolveInFlight removeObject:trackKey];
         return;
     }
     NSString *urlStr = manifestURLs[idx];
     if (!BCIsAddonEnabled(urlStr)) {
-        BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+        BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
         return;
     }
     [[BCClient shared] fetchManifest:urlStr completion:^(BCAddon *addon, NSError *err) {
         if (!addon || !BCIsAutoResolveEnabled()) {
-            BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+            BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
             return;
         }
         [[BCClient shared] searchAddon:addon query:query completion:^(NSArray<BCTrack *> *tracks, NSError *searchErr) {
-            BCTrack *match = tracks.firstObject;
+            BCTrack *match = BCBestMatchingTrack(tracks, title, artist);
             if (!match) {
-                BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
                 return;
             }
             [[BCClient shared] resolveStreamForTrack:match completion:^(NSURL *streamURL, NSError *streamErr) {
                 if (!streamURL || streamErr) {
-                    BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                    BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
                     return;
                 }
                 BCPreresolveEnsureMaps();
@@ -1769,29 +2170,30 @@ static void BCPreresolveUpcomingFromState(id state) {
     NSArray *ahead = (NSArray *)aheadObj;
     if (ahead.count == 0) return;
 
-    id nextTrack = ahead.firstObject;
-    if (!nextTrack) return;
-    id (*msgObj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
-    NSString *uri = [nextTrack respondsToSelector:@selector(uri)] ? msgObj(nextTrack, @selector(uri)) : nil;
-    NSString *title = [nextTrack respondsToSelector:@selector(title)] ? msgObj(nextTrack, @selector(title)) : nil;
-    NSString *artist = [nextTrack respondsToSelector:NSSelectorFromString(@"artistLine")] ? msgObj(nextTrack, NSSelectorFromString(@"artistLine")) : nil;
-    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
-    NSString *key = ([uri isKindOfClass:[NSString class]] && uri.length > 0)
-        ? uri
-        : [NSString stringWithFormat:@"%@|%@", title, [artist isKindOfClass:[NSString class]] ? artist : @""];
-
-    BCPreresolveEnsureMaps();
-    if (gBCPreresolvedByKey[key] || [gBCPreresolveInFlight containsObject:key]) return;
     NSArray<NSString *> *urls = [[BCAddonStore shared] savedManifestURLs];
     if (urls.count == 0) return;
-    [gBCPreresolveInFlight addObject:key];
-    NSString *query = ([artist isKindOfClass:[NSString class]] && artist.length > 0)
-        ? [NSString stringWithFormat:@"%@ %@", title, artist]
-        : title;
-    BCPreresolveTrackAtIndex(urls, 0, key, query);
+    BCPreresolveEnsureMaps();
+    id (*msgObj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    NSUInteger limit = MIN(ahead.count, 2);
+    for (NSUInteger i = 0; i < limit; i++) {
+        id nextTrack = ahead[i];
+        if (!nextTrack) continue;
+        NSString *uri = [nextTrack respondsToSelector:@selector(uri)] ? msgObj(nextTrack, @selector(uri)) : nil;
+        NSString *title = [nextTrack respondsToSelector:@selector(title)] ? msgObj(nextTrack, @selector(title)) : nil;
+        NSString *artist = [nextTrack respondsToSelector:NSSelectorFromString(@"artistLine")] ? msgObj(nextTrack, NSSelectorFromString(@"artistLine")) : nil;
+        if (![title isKindOfClass:[NSString class]] || title.length == 0) continue;
+        NSString *safeArtist = [artist isKindOfClass:[NSString class]] ? artist : @"";
+        NSString *key = ([uri isKindOfClass:[NSString class]] && uri.length > 0)
+            ? uri
+            : [NSString stringWithFormat:@"%@|%@", title, safeArtist];
+        if (gBCPreresolvedByKey[key] || [gBCPreresolveInFlight containsObject:key]) continue;
+        [gBCPreresolveInFlight addObject:key];
+        NSString *query = BCBuildSearchQuery(title, safeArtist);
+        BCPreresolveTrackAtIndex(urls, 0, key, title, safeArtist, query);
+    }
 }
 
-static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *query) {
+static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *title, NSString *artist, NSString *query) {
     if (!BCIsAutoResolveEnabled()) return;
     if (![gBCLastResolvedKey isEqualToString:trackKey]) return;
     if (idx >= manifestURLs.count) {
@@ -1805,24 +2207,24 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
 
     NSString *urlStr = manifestURLs[idx];
     if (!BCIsAddonEnabled(urlStr)) {
-        BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+        BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
         return;
     }
 
     [[BCClient shared] fetchManifest:urlStr completion:^(BCAddon *addon, NSError *err) {
         if (!addon || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) {
             if (err) [BCPlaybackEngine shared].lastFallbackReason = [NSString stringWithFormat:@"Manifest %@: %@", [NSURL URLWithString:urlStr].host ?: urlStr, err.localizedDescription];
-            BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+            BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
             return;
         }
         [[BCClient shared] searchAddon:addon query:query completion:^(NSArray<BCTrack *> *tracks, NSError *searchErr) {
             if (!BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
-            BCTrack *match = tracks.firstObject;
+            BCTrack *match = BCBestMatchingTrack(tracks, title, artist);
             if (!match) {
                 [BCPlaybackEngine shared].lastFallbackReason = searchErr
                     ? [NSString stringWithFormat:@"Search %@: %@", addon.name, searchErr.localizedDescription]
                     : [NSString stringWithFormat:@"No match on %@", addon.name];
-                BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
                 return;
             }
             [[BCClient shared] resolveStreamForTrack:match completion:^(NSURL *streamURL, NSError *streamErr) {
@@ -1832,7 +2234,7 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
                         ? [NSString stringWithFormat:@"Stream %@: %@", addon.name, streamErr.localizedDescription]
                         : [NSString stringWithFormat:@"Empty stream URL from %@", addon.name];
                     // Timeout, 401/403, or dead stream: fall back to the next addon (or Spotify if none remain).
-                    BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                    BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
                     return;
                 }
                 if (idx == 0) {
@@ -1866,7 +2268,7 @@ static void BCAutoResolveTrack(NSString *trackKey, NSString *title, NSString *ar
     NSArray<NSString *> *manifestURLs = [[BCAddonStore shared] savedManifestURLs];
     if (manifestURLs.count == 0) return;
 
-    NSString *query = artist.length > 0 ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
+    NSString *query = BCBuildSearchQuery(title, artist);
     if (query.length == 0) return;
 
     if (BCIsLosslessFirstEnabled()) {
@@ -1876,7 +2278,7 @@ static void BCAutoResolveTrack(NSString *trackKey, NSString *title, NSString *ar
         gBCLosslessFirstPausedForKey = NO;
     }
 
-    BCAutoResolveTrackAtIndex(manifestURLs, 0, trackKey, query);
+    BCAutoResolveTrackAtIndex(manifestURLs, 0, trackKey, title, artist ?: @"", query);
 }
 
 static void BCHandleNowPlayingState(id state) {
@@ -1953,7 +2355,7 @@ static void BCHandleNowPlayingState(id state) {
         return;
     }
 
-    BCDebugStep(@"01_autoresolve_start");
+    BCDebugStep([NSString stringWithFormat:@"01_resolve:%@ - %@", title ?: @"?", artist ?: @""]);
     BCAutoResolveTrack(key, title, artist ?: @"");
     BCPreresolveUpcomingFromState(state);
 }
@@ -2210,6 +2612,10 @@ static void BCInstallHooks(void) {
     BCSetLosslessFirstEnabled(sender.isOn);
 }
 
+- (void)crossfadeToggled:(UISwitch *)sender {
+    BCSetCrossfadeEnabled(sender.isOn);
+}
+
 - (void)qualityChanged:(UISegmentedControl *)sender {
     BCSetPreferredQuality(sender.selectedSegmentIndex);
 }
@@ -2329,7 +2735,7 @@ static void BCInstallHooks(void) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (_showingSearch) return _results.count;
     // Section 0: 0=Auto-resolve, 1=Source badge, 2=Lossless-first, 3=Quality, 4=Clear Cache, (5=Stream Info, 6=Stop Addon Playback)
-    if (section == 0) return [BCPlaybackEngine shared].isAddonActive ? 7 : 5;
+    if (section == 0) return [BCPlaybackEngine shared].isAddonActive ? 9 : 7;
     return _manifestURLs.count;
 }
 
@@ -2387,18 +2793,33 @@ static void BCInstallHooks(void) {
         } else if (indexPath.row == 3) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"Crossfade (AutoMix)";
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = BCIsCrossfadeEnabled();
+            [toggle addTarget:self action:@selector(crossfadeToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            return cell;
+        } else if (indexPath.row == 4) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"Quality";
             UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Lossless", @"High", @"Data"]];
             seg.selectedSegmentIndex = BCPreferredQuality();
             [seg addTarget:self action:@selector(qualityChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
             return cell;
-        } else if (indexPath.row == 4) {
+        } else if (indexPath.row == 5) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
             cell.textLabel.text = @"Clear Audio Cache";
             cell.detailTextLabel.text = [[BCCacheManager shared] formattedCacheSize];
             return cell;
-        } else if (indexPath.row == 5) {
+        } else if (indexPath.row == 6) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+            cell.textLabel.text = @"Playback Log";
+            cell.detailTextLabel.text = @"View / Copy";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        } else if (indexPath.row == 7) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
             BCPlaybackEngine *engine = [BCPlaybackEngine shared];
             cell.textLabel.text = @"Stream Info";
@@ -2467,7 +2888,7 @@ static void BCInstallHooks(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 4) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 5) {
         [[BCCacheManager shared] clearCache];
         __weak UITableView *weakTV = tableView;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2478,7 +2899,22 @@ static void BCInstallHooks(void) {
         });
         return;
     }
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 5) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 6) {
+        NSString *logText = BCLogReadAll();
+        UIAlertController *logVC = [UIAlertController alertControllerWithTitle:@"Playback Log"
+                                                                       message:logText
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [logVC addAction:[UIAlertAction actionWithTitle:@"Copy All" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [UIPasteboard generalPasteboard].string = logText;
+        }]];
+        [logVC addAction:[UIAlertAction actionWithTitle:@"Clear Log" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            BCLogClear();
+        }]];
+        [logVC addAction:[UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:logVC animated:YES completion:nil];
+        return;
+    }
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 7) {
         NSString *(^buildMsg)(void) = ^NSString * {
             BCPlaybackEngine *engine = [BCPlaybackEngine shared];
             BCTrack *t = engine.activeTrack;
@@ -2520,7 +2956,7 @@ static void BCInstallHooks(void) {
         [self presentViewController:info animated:YES completion:nil];
         return;
     }
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 6) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 8) {
         [[BCPlaybackEngine shared] stop];
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationAutomatic];
         return;
