@@ -1737,219 +1737,248 @@ static void BCInstallHooks(void) {
 
 @end
 
-#pragma mark - Retrine Settings Integration (SGRootPage / SGModPage)
+#pragma mark - Retrine Settings Integration (SGRootPage DataSource/Delegate)
 
-static IMP gBCOrigRootViewDidLoad = NULL;
-static IMP gBCOrigModRebuild = NULL;
+static IMP gBCOrigNumSections = NULL;
+static IMP gBCOrigNumRows = NULL;
+static IMP gBCOrigHeaderHeight = NULL;
+static IMP gBCOrigHeaderView = NULL;
+static IMP gBCOrigFooterHeight = NULL;
+static IMP gBCOrigRowHeight = NULL;
+static IMP gBCOrigCellForRow = NULL;
+static IMP gBCOrigDidSelect = NULL;
+static IMP gBCOrigDidHighlight = NULL;
 
-static void BCSetObjProp(id obj, NSString *selName, id val) {
-    SEL sel = NSSelectorFromString(selName);
-    if (obj && [obj respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, val);
-    }
-}
-
-static void BCSetBoolProp(id obj, NSString *selName, BOOL val) {
-    SEL sel = NSSelectorFromString(selName);
-    if (obj && [obj respondsToSelector:sel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, val);
-    }
-}
-
-static Ivar BCFindIvar(id obj, const char *name) {
-    Ivar iv = class_getInstanceVariable([obj class], name);
-    if (!iv) {
-        Class modPageCls = NSClassFromString(@"SGModPage");
-        if (modPageCls) iv = class_getInstanceVariable(modPageCls, name);
-    }
-    return iv;
-}
-
-static void BCInjectSettingsRow(UIViewController *rootPage) {
-    if (!rootPage) return;
+static BOOL BCIsRootPage(id obj) {
     Class rootCls = NSClassFromString(@"SGRootPage");
-    if (rootCls && ![rootPage isKindOfClass:rootCls]) return;
-
-    Class sectionCls = NSClassFromString(@"SGModSection");
-    Class rowCls = NSClassFromString(@"SGModRow");
-    if (!sectionCls || !rowCls) return;
-
-    Ivar sectionsIvar = BCFindIvar(rootPage, "_sections");
-    if (!sectionsIvar) return;
-    Ivar shownIvar = BCFindIvar(rootPage, "_shown");
-
-    id rawSections = object_getIvar(rootPage, sectionsIvar);
-    NSArray *existing = [rawSections isKindOfClass:[NSArray class]] ? (NSArray *)rawSections : @[];
-
-    __weak UIViewController *weakRoot = rootPage;
-
-    id row = [[rowCls alloc] init];
-    BCSetObjProp(row, @"setTitle:", @"BitChord Addons");
-    BCSetObjProp(row, @"setSubtitle:", @"HTTP addons & auto-resolve");
-    BCSetObjProp(row, @"setSymbol:", @"puzzlepiece.extension");
-    BCSetObjProp(row, @"setKeywords:", @"bitchord addon stream flac");
-    BCSetBoolProp(row, @"setShows:", YES);
-
-    NSString *(^valueBlock)(void) = ^NSString *{
-        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
-        if (engine.isAddonActive && engine.activeTrack.addon.name.length > 0) {
-            NSString *fmt = engine.activeTrack.formatLabel;
-            return fmt.length > 0 ? [NSString stringWithFormat:@"%@ · %@", engine.activeTrack.addon.name, fmt] : engine.activeTrack.addon.name;
-        }
-        return BCIsAutoResolveEnabled() ? @"On" : @"Off";
-    };
-    BCSetObjProp(row, @"setValue:", valueBlock);
-
-    void (^actionBlock)(void) = ^{
-        UIViewController *strongRoot = weakRoot;
-        if (!strongRoot) return;
-        BCAddonsViewController *vc = [[BCAddonsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        if (strongRoot.navigationController) {
-            [strongRoot.navigationController pushViewController:vc animated:YES];
-        } else {
-            UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-            [strongRoot presentViewController:nav animated:YES completion:nil];
-        }
-    };
-    BCSetObjProp(row, @"setAction:", actionBlock);
-
-    SEL titleSel = NSSelectorFromString(@"title");
-    SEL rowsSel = NSSelectorFromString(@"rows");
-    NSMutableArray *updated = [existing mutableCopy];
-    BOOL inserted = NO;
-
-    for (id sec in updated) {
-        if ([sec respondsToSelector:titleSel] && [sec respondsToSelector:rowsSel]) {
-            id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
-            if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
-                NSArray *curRows = ((id (*)(id, SEL))objc_msgSend)(sec, rowsSel) ?: @[];
-                for (id r in curRows) {
-                    if ([r respondsToSelector:titleSel]) {
-                        id rt = ((id (*)(id, SEL))objc_msgSend)(r, titleSel);
-                        if ([rt isKindOfClass:[NSString class]] && [rt isEqualToString:@"BitChord Addons"]) {
-                            return; // Already present
-                        }
-                    }
-                }
-                NSMutableArray *newRows = [curRows mutableCopy];
-                [newRows addObject:row];
-                BCSetObjProp(sec, @"setRows:", [newRows copy]);
-                inserted = YES;
-                break;
-            }
-        }
-    }
-
-    if (!inserted) {
-        id section = [[sectionCls alloc] init];
-        BCSetObjProp(section, @"setTitle:", @"Addons");
-        BCSetObjProp(section, @"setRows:", @[row]);
-        BCSetObjProp(section, @"setFooter:", @"Manage companion addons and audio badges.");
-        [updated addObject:section];
-    }
-
-    NSArray *finalSections = [updated copy];
-    object_setIvar(rootPage, sectionsIvar, finalSections);
-
-    // Recompute _shown using SGModPage's own -rowsToShow (never blindly push an SGModSection into _shown!).
-    if (shownIvar) {
-        SEL rowsToShowSel = NSSelectorFromString(@"rowsToShow");
-        if ([rootPage respondsToSelector:rowsToShowSel]) {
-            id computed = ((id (*)(id, SEL))objc_msgSend)(rootPage, rowsToShowSel);
-            if ([computed isKindOfClass:[NSArray class]]) {
-                object_setIvar(rootPage, shownIvar, computed);
-            }
-        } else {
-            id rawShown = object_getIvar(rootPage, shownIvar);
-            if ([rawShown isKindOfClass:[NSArray class]]) {
-                NSArray *curShown = (NSArray *)rawShown;
-                id first = curShown.firstObject;
-                id addonsSec = nil;
-                for (id sec in finalSections) {
-                    if ([sec respondsToSelector:titleSel]) {
-                        id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
-                        if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
-                            addonsSec = sec;
-                            break;
-                        }
-                    }
-                }
-                if (addonsSec) {
-                    if (first && [first isKindOfClass:sectionCls] && ![curShown containsObject:addonsSec]) {
-                        NSMutableArray *shownCopy = [curShown mutableCopy];
-                        [shownCopy addObject:addonsSec];
-                        object_setIvar(rootPage, shownIvar, [shownCopy copy]);
-                    } else if (first && [first isKindOfClass:[NSArray class]]) {
-                        NSArray *addonRows = [addonsSec respondsToSelector:rowsSel]
-                            ? (((id (*)(id, SEL))objc_msgSend)(addonsSec, rowsSel) ?: @[])
-                            : @[];
-                        NSMutableArray *shownCopy = [curShown mutableCopy];
-                        if (shownCopy.count < finalSections.count) {
-                            [shownCopy addObject:addonRows];
-                        } else {
-                            shownCopy[shownCopy.count - 1] = addonRows;
-                        }
-                        object_setIvar(rootPage, shownIvar, [shownCopy copy]);
-                    }
-                }
-            }
-        }
-    }
-
-    // Reload asynchronously so we never re-enter UITableView layout/viewDidLoad mid-update.
-    __weak UIViewController *weakPage = rootPage;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *page = weakPage;
-        if (!page || !page.isViewLoaded) return;
-        if ([page respondsToSelector:@selector(tableView)]) {
-            UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(page, @selector(tableView));
-            if ([tv isKindOfClass:[UITableView class]] && tv.window != nil) {
-                [tv reloadData];
-            }
-        }
-    });
+    return rootCls && [obj isKindOfClass:rootCls];
 }
 
-static void BCHook_rootViewDidLoad(id self, SEL _cmd) {
-    if (gBCOrigRootViewDidLoad) {
-        ((void (*)(id, SEL))gBCOrigRootViewDidLoad)(self, _cmd);
-    }
-    BCInjectSettingsRow((UIViewController *)self);
+static NSInteger BCOrigSectionCount(id self, UITableView *tv) {
+    if (!gBCOrigNumSections) return 0;
+    return ((NSInteger (*)(id, SEL, id))gBCOrigNumSections)(self, @selector(numberOfSectionsInTableView:), tv);
 }
 
-static void BCHook_modRebuild(id self, SEL _cmd) {
-    if (gBCOrigModRebuild) {
-        ((void (*)(id, SEL))gBCOrigModRebuild)(self, _cmd);
+static BOOL BCIsMySection(id self, UITableView *tv, NSInteger sec) {
+    if (!BCIsRootPage(self)) return NO;
+    return sec == BCOrigSectionCount(self, tv);
+}
+
+static NSInteger BCHook_numSections(id self, SEL _cmd, UITableView *tv) {
+    NSInteger base = BCOrigSectionCount(self, tv);
+    return BCIsRootPage(self) ? base + 1 : base;
+}
+
+static NSInteger BCHook_numRows(id self, SEL _cmd, UITableView *tv, NSInteger sec) {
+    if (BCIsMySection(self, tv, sec)) return 1;
+    if (gBCOrigNumRows) {
+        return ((NSInteger (*)(id, SEL, id, NSInteger))gBCOrigNumRows)(self, _cmd, tv, sec);
     }
-    Class rootCls = NSClassFromString(@"SGRootPage");
-    if (rootCls && [self isKindOfClass:rootCls]) {
-        BCInjectSettingsRow((UIViewController *)self);
+    return 0;
+}
+
+static CGFloat BCHook_headerHeight(id self, SEL _cmd, UITableView *tv, NSInteger sec) {
+    if (BCIsMySection(self, tv, sec)) return 32.0;
+    if (gBCOrigHeaderHeight) {
+        return ((CGFloat (*)(id, SEL, id, NSInteger))gBCOrigHeaderHeight)(self, _cmd, tv, sec);
     }
+    return 0.0;
+}
+
+static UIView *BCHook_headerView(id self, SEL _cmd, UITableView *tv, NSInteger sec) {
+    if (BCIsMySection(self, tv, sec)) {
+        UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, tv.bounds.size.width, 32.0)];
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(28.0, 10.0, tv.bounds.size.width - 56.0, 18.0)];
+        lbl.text = @"BITCHORD";
+        lbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+        lbl.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
+        lbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [wrap addSubview:lbl];
+        return wrap;
+    }
+    if (gBCOrigHeaderView) {
+        return ((UIView *(*)(id, SEL, id, NSInteger))gBCOrigHeaderView)(self, _cmd, tv, sec);
+    }
+    return nil;
+}
+
+static CGFloat BCHook_footerHeight(id self, SEL _cmd, UITableView *tv, NSInteger sec) {
+    if (BCIsMySection(self, tv, sec)) return 14.0;
+    if (gBCOrigFooterHeight) {
+        return ((CGFloat (*)(id, SEL, id, NSInteger))gBCOrigFooterHeight)(self, _cmd, tv, sec);
+    }
+    return 0.0;
+}
+
+static CGFloat BCHook_rowHeight(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
+    if (BCIsMySection(self, tv, ip.section)) return 62.0;
+    if (gBCOrigRowHeight) {
+        return ((CGFloat (*)(id, SEL, id, id))gBCOrigRowHeight)(self, _cmd, tv, ip);
+    }
+    return UITableViewAutomaticDimension;
+}
+
+static UITableViewCell *BCHook_cellForRow(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
+    if (BCIsMySection(self, tv, ip.section)) {
+        static NSString *cid = @"BCSettingsCardCell";
+        UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+            cell.backgroundColor = [UIColor clearColor];
+            cell.contentView.backgroundColor = [UIColor clearColor];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+            UIView *card = [[UIView alloc] init];
+            card.tag = 101;
+            card.backgroundColor = [UIColor colorWithWhite:0.11 alpha:0.95];
+            card.layer.cornerRadius = 22.0;
+            card.layer.borderWidth = 0.5;
+            card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+            card.translatesAutoresizingMaskIntoConstraints = NO;
+            [cell.contentView addSubview:card];
+
+            UIView *iconBox = [[UIView alloc] init];
+            iconBox.backgroundColor = [UIColor colorWithRed:0.35 green:0.34 blue:0.84 alpha:1.0];
+            iconBox.layer.cornerRadius = 9.0;
+            iconBox.translatesAutoresizingMaskIntoConstraints = NO;
+            [card addSubview:iconBox];
+
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold];
+            UIImageView *iv = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"puzzlepiece.extension" withConfiguration:cfg]];
+            iv.tintColor = [UIColor whiteColor];
+            iv.contentMode = UIViewContentModeScaleAspectFit;
+            iv.translatesAutoresizingMaskIntoConstraints = NO;
+            [iconBox addSubview:iv];
+
+            UILabel *titleLbl = [[UILabel alloc] init];
+            titleLbl.tag = 102;
+            titleLbl.text = @"BitChord Addons";
+            titleLbl.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+            titleLbl.textColor = [UIColor whiteColor];
+            titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [card addSubview:titleLbl];
+
+            UILabel *subLbl = [[UILabel alloc] init];
+            subLbl.tag = 103;
+            subLbl.text = @"HTTP addons & auto-resolve";
+            subLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
+            subLbl.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+            subLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [card addSubview:subLbl];
+
+            UILabel *valLbl = [[UILabel alloc] init];
+            valLbl.tag = 104;
+            valLbl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+            valLbl.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+            valLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [card addSubview:valLbl];
+
+            UIImageSymbolConfiguration *chevCfg = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightSemibold];
+            UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:chevCfg]];
+            chev.tintColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+            chev.translatesAutoresizingMaskIntoConstraints = NO;
+            [card addSubview:chev];
+
+            [NSLayoutConstraint activateConstraints:@[
+                [card.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:2.0],
+                [card.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-2.0],
+                [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+                [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+
+                [iconBox.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+                [iconBox.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+                [iconBox.widthAnchor constraintEqualToConstant:30.0],
+                [iconBox.heightAnchor constraintEqualToConstant:30.0],
+
+                [iv.centerXAnchor constraintEqualToAnchor:iconBox.centerXAnchor],
+                [iv.centerYAnchor constraintEqualToAnchor:iconBox.centerYAnchor],
+
+                [titleLbl.leadingAnchor constraintEqualToAnchor:iconBox.trailingAnchor constant:14.0],
+                [titleLbl.topAnchor constraintEqualToAnchor:card.topAnchor constant:11.0],
+                [titleLbl.trailingAnchor constraintLessThanOrEqualToAnchor:valLbl.leadingAnchor constant:-8.0],
+
+                [subLbl.leadingAnchor constraintEqualToAnchor:titleLbl.leadingAnchor],
+                [subLbl.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:1.0],
+                [subLbl.trailingAnchor constraintLessThanOrEqualToAnchor:valLbl.leadingAnchor constant:-8.0],
+
+                [chev.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+                [chev.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+
+                [valLbl.trailingAnchor constraintEqualToAnchor:chev.leadingAnchor constant:-8.0],
+                [valLbl.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
+            ]];
+        }
+        UILabel *valLbl = (UILabel *)[cell.contentView viewWithTag:104];
+        if (valLbl) {
+            BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+            if (engine.isAddonActive && engine.activeTrack.addon.name.length > 0) {
+                NSString *fmt = engine.activeTrack.formatLabel;
+                valLbl.text = fmt.length > 0 ? [NSString stringWithFormat:@"%@ · %@", engine.activeTrack.addon.name, fmt] : engine.activeTrack.addon.name;
+            } else {
+                valLbl.text = BCIsAutoResolveEnabled() ? @"On" : @"Off";
+            }
+        }
+        return cell;
+    }
+    if (gBCOrigCellForRow) {
+        return ((UITableViewCell *(*)(id, SEL, id, id))gBCOrigCellForRow)(self, _cmd, tv, ip);
+    }
+    return [[UITableViewCell alloc] init];
+}
+
+static void BCHook_didSelect(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
+    if (BCIsMySection(self, tv, ip.section)) {
+        [tv deselectRowAtIndexPath:ip animated:YES];
+        UIViewController *vcSelf = (UIViewController *)self;
+        BCAddonsViewController *dest = [[BCAddonsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        if (vcSelf.navigationController) {
+            [vcSelf.navigationController pushViewController:dest animated:YES];
+        } else {
+            UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:dest];
+            [vcSelf presentViewController:nav animated:YES completion:nil];
+        }
+        return;
+    }
+    if (gBCOrigDidSelect) {
+        ((void (*)(id, SEL, id, id))gBCOrigDidSelect)(self, _cmd, tv, ip);
+    }
+}
+
+static void BCHook_didHighlight(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
+    if (BCIsMySection(self, tv, ip.section)) return;
+    if (gBCOrigDidHighlight) {
+        ((void (*)(id, SEL, id, id))gBCOrigDidHighlight)(self, _cmd, tv, ip);
+    }
+}
+
+static IMP BCReplaceMethod(Class cls, SEL sel, IMP newIMP) {
+    if (!cls) return NULL;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NULL;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, newIMP);
+    return orig;
 }
 
 static void BCInstallSettingsHook(void) {
-    static BOOL installedRoot = NO;
-    static BOOL installedRebuild = NO;
+    static BOOL installed = NO;
+    if (installed) return;
 
-    Class rootCls = NSClassFromString(@"SGRootPage");
-    if (rootCls && !installedRoot) {
-        Method m = class_getInstanceMethod(rootCls, @selector(viewDidLoad));
-        if (m) {
-            gBCOrigRootViewDidLoad = method_getImplementation(m);
-            method_setImplementation(m, (IMP)BCHook_rootViewDidLoad);
-            installedRoot = YES;
-        }
-    }
     Class modCls = NSClassFromString(@"SGModPage");
-    if (modCls && !installedRebuild) {
-        SEL rebuildSel = NSSelectorFromString(@"rebuild");
-        Method m = class_getInstanceMethod(modCls, rebuildSel);
-        if (m) {
-            gBCOrigModRebuild = method_getImplementation(m);
-            method_setImplementation(m, (IMP)BCHook_modRebuild);
-            installedRebuild = YES;
-        }
-    }
+    Class rootCls = NSClassFromString(@"SGRootPage");
+    if (!modCls || !rootCls) return;
+
+    gBCOrigNumSections   = BCReplaceMethod(modCls,  @selector(numberOfSectionsInTableView:), (IMP)BCHook_numSections);
+    gBCOrigNumRows       = BCReplaceMethod(modCls,  @selector(tableView:numberOfRowsInSection:), (IMP)BCHook_numRows);
+    gBCOrigHeaderHeight  = BCReplaceMethod(modCls,  @selector(tableView:heightForHeaderInSection:), (IMP)BCHook_headerHeight);
+    gBCOrigHeaderView    = BCReplaceMethod(modCls,  @selector(tableView:viewForHeaderInSection:), (IMP)BCHook_headerView);
+    gBCOrigFooterHeight  = BCReplaceMethod(modCls,  @selector(tableView:heightForFooterInSection:), (IMP)BCHook_footerHeight);
+    gBCOrigRowHeight     = BCReplaceMethod(modCls,  @selector(tableView:heightForRowAtIndexPath:), (IMP)BCHook_rowHeight);
+    gBCOrigCellForRow    = BCReplaceMethod(modCls,  @selector(tableView:cellForRowAtIndexPath:), (IMP)BCHook_cellForRow);
+    gBCOrigDidHighlight  = BCReplaceMethod(modCls,  @selector(tableView:didHighlightRowAtIndexPath:), (IMP)BCHook_didHighlight);
+    gBCOrigDidSelect     = BCReplaceMethod(rootCls, @selector(tableView:didSelectRowAtIndexPath:), (IMP)BCHook_didSelect);
+
+    installed = YES;
 }
 
 __attribute__((constructor))
