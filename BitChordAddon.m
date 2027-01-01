@@ -1583,13 +1583,8 @@ static void BCInstallHooks(void) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (_showingSearch || section != 0) return nil;
-    return [NSString stringWithFormat:@"Last playback step: %@", BCLastDebugStep()];
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (!_showingSearch && section == 0) {
-        return @"When off, zero addon requests are made. Show source badge displays the active addon and format on the mini-player and Lock Screen.";
+        return [NSString stringWithFormat:@"Last playback step: %@\nWhen off, zero addon requests are made. Show source badge displays the active addon and format on the mini-player and Lock Screen.", BCLastDebugStep()];
     }
     if (!_showingSearch && section == 1) {
         return @"Tap an addon to enable/disable it. Pull down to refresh health dots. Tap Edit to reorder priority.";
