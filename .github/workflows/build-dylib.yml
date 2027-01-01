@@ -26,6 +26,7 @@ jobs:
             -framework MediaPlayer \
             -framework Security \
             -framework CoreGraphics \
+            -framework CoreMedia \
             -install_name @rpath/BitChordAddon.dylib \
             BitChordAddon.m \
             -o BitChordAddon.dylib
