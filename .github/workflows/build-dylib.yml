@@ -1,0 +1,45 @@
+name: Build BitChordAddon.dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 dylib
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "Using SDK: $SDK_PATH"
+          clang -dynamiclib -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -framework AVFoundation \
+            -framework MediaPlayer \
+            -framework Security \
+            -framework CoreGraphics \
+            -install_name @rpath/BitChordAddon.dylib \
+            BitChordAddon.m \
+            -o BitChordAddon.dylib
+
+      - name: Verify Mach-O & ad-hoc sign
+        run: |
+          file BitChordAddon.dylib
+          otool -D BitChordAddon.dylib
+          otool -L BitChordAddon.dylib
+          codesign --force --sign - BitChordAddon.dylib
+
+      - name: Upload BitChordAddon.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BitChordAddon-dylib
+          path: BitChordAddon.dylib
+          if-no-files-found: error
