@@ -522,6 +522,11 @@ static IMP gAMOrigRowHeight = NULL;
 static IMP gAMOrigCellForRow = NULL;
 static IMP gAMOrigDidSelect = NULL;
 static IMP gAMOrigDidHighlight = NULL;
+static IMP gAMOrigRowAt = NULL;
+static IMP gAMOrigRoundTop = NULL;
+static IMP gAMOrigHidesSection = NULL;
+static IMP gAMOrigContextMenu = NULL;
+static IMP gAMOrigRoundVisible = NULL;
 
 static BOOL AMIsRootPage(id obj) {
     Class rootCls = NSClassFromString(@"SGRootPage");
@@ -719,6 +724,59 @@ static void AMHook_didHighlight(id self, SEL _cmd, UITableView *tv, NSIndexPath 
     }
 }
 
+static id AMHook_rowAt(id self, SEL _cmd, NSIndexPath *ip) {
+    if (AMIsRootPage(self) && ip && [self respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(self, @selector(tableView));
+        if (AMIsMySection(self, tv, ip.section)) return nil;
+    }
+    if (gAMOrigRowAt) {
+        return ((id (*)(id, SEL, id))gAMOrigRowAt)(self, _cmd, ip);
+    }
+    return nil;
+}
+
+static void AMHook_roundTop(id self, SEL _cmd, id cell, NSIndexPath *ip) {
+    if (AMIsRootPage(self) && ip && [self respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(self, @selector(tableView));
+        if (AMIsMySection(self, tv, ip.section)) return;
+    }
+    if (gAMOrigRoundTop) {
+        ((void (*)(id, SEL, id, id))gAMOrigRoundTop)(self, _cmd, cell, ip);
+    }
+}
+
+static BOOL AMHook_hidesSection(id self, SEL _cmd, NSInteger sec) {
+    if (AMIsRootPage(self) && [self respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(self, @selector(tableView));
+        if (AMIsMySection(self, tv, sec)) return NO;
+    }
+    if (gAMOrigHidesSection) {
+        return ((BOOL (*)(id, SEL, NSInteger))gAMOrigHidesSection)(self, _cmd, sec);
+    }
+    return NO;
+}
+
+static id AMHook_contextMenu(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip, CGPoint pt) {
+    if (AMIsMySection(self, tv, ip.section)) return nil;
+    if (gAMOrigContextMenu) {
+        return ((id (*)(id, SEL, id, id, CGPoint))gAMOrigContextMenu)(self, _cmd, tv, ip, pt);
+    }
+    return nil;
+}
+
+static void AMHook_roundVisible(id self, SEL _cmd) {
+    if (!gAMOrigRoundVisible) return;
+    if (AMIsRootPage(self)) {
+        @try {
+            ((void (*)(id, SEL))gAMOrigRoundVisible)(self, _cmd);
+        } @catch (NSException *ex) {
+            // Ignore out-of-bounds _shown lookup for appended companion dylib sections.
+        }
+        return;
+    }
+    ((void (*)(id, SEL))gAMOrigRoundVisible)(self, _cmd);
+}
+
 static IMP AMReplaceMethod(Class cls, SEL sel, IMP newIMP) {
     if (!cls) return NULL;
     Method m = class_getInstanceMethod(cls, sel);
@@ -745,6 +803,11 @@ static void AMInstallSettingsHook(void) {
     gAMOrigCellForRow    = AMReplaceMethod(modCls,  @selector(tableView:cellForRowAtIndexPath:), (IMP)AMHook_cellForRow);
     gAMOrigDidHighlight  = AMReplaceMethod(modCls,  @selector(tableView:didHighlightRowAtIndexPath:), (IMP)AMHook_didHighlight);
     gAMOrigDidSelect     = AMReplaceMethod(rootCls, @selector(tableView:didSelectRowAtIndexPath:), (IMP)AMHook_didSelect);
+    gAMOrigRowAt         = AMReplaceMethod(modCls,  NSSelectorFromString(@"rowAt:"), (IMP)AMHook_rowAt);
+    gAMOrigRoundTop      = AMReplaceMethod(modCls,  NSSelectorFromString(@"roundTopOf:at:"), (IMP)AMHook_roundTop);
+    gAMOrigHidesSection  = AMReplaceMethod(modCls,  NSSelectorFromString(@"hidesSection:"), (IMP)AMHook_hidesSection);
+    gAMOrigContextMenu   = AMReplaceMethod(modCls,  @selector(tableView:contextMenuConfigurationForRowAtIndexPath:point:), (IMP)AMHook_contextMenu);
+    gAMOrigRoundVisible  = AMReplaceMethod(modCls,  NSSelectorFromString(@"roundVisibleCards"), (IMP)AMHook_roundVisible);
 
     installed = YES;
 }

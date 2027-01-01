@@ -1748,6 +1748,11 @@ static IMP gBCOrigRowHeight = NULL;
 static IMP gBCOrigCellForRow = NULL;
 static IMP gBCOrigDidSelect = NULL;
 static IMP gBCOrigDidHighlight = NULL;
+static IMP gBCOrigRowAt = NULL;
+static IMP gBCOrigRoundTop = NULL;
+static IMP gBCOrigHidesSection = NULL;
+static IMP gBCOrigContextMenu = NULL;
+static IMP gBCOrigRoundVisible = NULL;
 
 static BOOL BCIsRootPage(id obj) {
     Class rootCls = NSClassFromString(@"SGRootPage");
@@ -1951,6 +1956,59 @@ static void BCHook_didHighlight(id self, SEL _cmd, UITableView *tv, NSIndexPath 
     }
 }
 
+static id BCHook_rowAt(id self, SEL _cmd, NSIndexPath *ip) {
+    if (BCIsRootPage(self) && ip && [self respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(self, @selector(tableView));
+        if (BCIsMySection(self, tv, ip.section)) return nil;
+    }
+    if (gBCOrigRowAt) {
+        return ((id (*)(id, SEL, id))gBCOrigRowAt)(self, _cmd, ip);
+    }
+    return nil;
+}
+
+static void BCHook_roundTop(id self, SEL _cmd, id cell, NSIndexPath *ip) {
+    if (BCIsRootPage(self) && ip && [self respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(self, @selector(tableView));
+        if (BCIsMySection(self, tv, ip.section)) return;
+    }
+    if (gBCOrigRoundTop) {
+        ((void (*)(id, SEL, id, id))gBCOrigRoundTop)(self, _cmd, cell, ip);
+    }
+}
+
+static BOOL BCHook_hidesSection(id self, SEL _cmd, NSInteger sec) {
+    if (BCIsRootPage(self) && [self respondsToSelector:@selector(tableView)]) {
+        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(self, @selector(tableView));
+        if (BCIsMySection(self, tv, sec)) return NO;
+    }
+    if (gBCOrigHidesSection) {
+        return ((BOOL (*)(id, SEL, NSInteger))gBCOrigHidesSection)(self, _cmd, sec);
+    }
+    return NO;
+}
+
+static id BCHook_contextMenu(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip, CGPoint pt) {
+    if (BCIsMySection(self, tv, ip.section)) return nil;
+    if (gBCOrigContextMenu) {
+        return ((id (*)(id, SEL, id, id, CGPoint))gBCOrigContextMenu)(self, _cmd, tv, ip, pt);
+    }
+    return nil;
+}
+
+static void BCHook_roundVisible(id self, SEL _cmd) {
+    if (!gBCOrigRoundVisible) return;
+    if (BCIsRootPage(self)) {
+        @try {
+            ((void (*)(id, SEL))gBCOrigRoundVisible)(self, _cmd);
+        } @catch (NSException *ex) {
+            // Ignore out-of-bounds _shown lookup for appended companion dylib sections.
+        }
+        return;
+    }
+    ((void (*)(id, SEL))gBCOrigRoundVisible)(self, _cmd);
+}
+
 static IMP BCReplaceMethod(Class cls, SEL sel, IMP newIMP) {
     if (!cls) return NULL;
     Method m = class_getInstanceMethod(cls, sel);
@@ -1977,6 +2035,11 @@ static void BCInstallSettingsHook(void) {
     gBCOrigCellForRow    = BCReplaceMethod(modCls,  @selector(tableView:cellForRowAtIndexPath:), (IMP)BCHook_cellForRow);
     gBCOrigDidHighlight  = BCReplaceMethod(modCls,  @selector(tableView:didHighlightRowAtIndexPath:), (IMP)BCHook_didHighlight);
     gBCOrigDidSelect     = BCReplaceMethod(rootCls, @selector(tableView:didSelectRowAtIndexPath:), (IMP)BCHook_didSelect);
+    gBCOrigRowAt         = BCReplaceMethod(modCls,  NSSelectorFromString(@"rowAt:"), (IMP)BCHook_rowAt);
+    gBCOrigRoundTop      = BCReplaceMethod(modCls,  NSSelectorFromString(@"roundTopOf:at:"), (IMP)BCHook_roundTop);
+    gBCOrigHidesSection  = BCReplaceMethod(modCls,  NSSelectorFromString(@"hidesSection:"), (IMP)BCHook_hidesSection);
+    gBCOrigContextMenu   = BCReplaceMethod(modCls,  @selector(tableView:contextMenuConfigurationForRowAtIndexPath:point:), (IMP)BCHook_contextMenu);
+    gBCOrigRoundVisible  = BCReplaceMethod(modCls,  NSSelectorFromString(@"roundVisibleCards"), (IMP)BCHook_roundVisible);
 
     installed = YES;
 }
