@@ -620,33 +620,63 @@ static void AMInjectSettingsRow(UIViewController *rootPage) {
     NSArray *finalSections = [updated copy];
     object_setIvar(rootPage, sectionsIvar, finalSections);
 
+    // Recompute _shown using SGModPage's own -rowsToShow (never blindly push an SGModSection into _shown!).
     if (shownIvar) {
-        id rawShown = object_getIvar(rootPage, shownIvar);
-        if ([rawShown isKindOfClass:[NSArray class]]) {
-            NSMutableArray *shownCopy = [(NSArray *)rawShown mutableCopy];
-            id addonsSec = nil;
-            for (id sec in finalSections) {
-                if ([sec respondsToSelector:titleSel]) {
-                    id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
-                    if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
-                        addonsSec = sec;
-                        break;
+        SEL rowsToShowSel = NSSelectorFromString(@"rowsToShow");
+        if ([rootPage respondsToSelector:rowsToShowSel]) {
+            id computed = ((id (*)(id, SEL))objc_msgSend)(rootPage, rowsToShowSel);
+            if ([computed isKindOfClass:[NSArray class]]) {
+                object_setIvar(rootPage, shownIvar, computed);
+            }
+        } else {
+            id rawShown = object_getIvar(rootPage, shownIvar);
+            if ([rawShown isKindOfClass:[NSArray class]]) {
+                NSArray *curShown = (NSArray *)rawShown;
+                id first = curShown.firstObject;
+                id addonsSec = nil;
+                for (id sec in finalSections) {
+                    if ([sec respondsToSelector:titleSel]) {
+                        id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
+                        if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
+                            addonsSec = sec;
+                            break;
+                        }
                     }
                 }
-            }
-            if (addonsSec && ![shownCopy containsObject:addonsSec]) {
-                [shownCopy addObject:addonsSec];
-                object_setIvar(rootPage, shownIvar, [shownCopy copy]);
+                if (addonsSec) {
+                    if (first && [first isKindOfClass:sectionCls] && ![curShown containsObject:addonsSec]) {
+                        NSMutableArray *shownCopy = [curShown mutableCopy];
+                        [shownCopy addObject:addonsSec];
+                        object_setIvar(rootPage, shownIvar, [shownCopy copy]);
+                    } else if (first && [first isKindOfClass:[NSArray class]]) {
+                        NSArray *addonRows = [addonsSec respondsToSelector:rowsSel]
+                            ? (((id (*)(id, SEL))objc_msgSend)(addonsSec, rowsSel) ?: @[])
+                            : @[];
+                        NSMutableArray *shownCopy = [curShown mutableCopy];
+                        if (shownCopy.count < finalSections.count) {
+                            [shownCopy addObject:addonRows];
+                        } else {
+                            shownCopy[shownCopy.count - 1] = addonRows;
+                        }
+                        object_setIvar(rootPage, shownIvar, [shownCopy copy]);
+                    }
+                }
             }
         }
     }
 
-    if ([rootPage respondsToSelector:@selector(tableView)]) {
-        UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(rootPage, @selector(tableView));
-        if ([tv isKindOfClass:[UITableView class]]) {
-            [tv reloadData];
+    // Reload asynchronously so we never re-enter UITableView layout/viewDidLoad mid-update.
+    __weak UIViewController *weakPage = rootPage;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *page = weakPage;
+        if (!page || !page.isViewLoaded) return;
+        if ([page respondsToSelector:@selector(tableView)]) {
+            UITableView *tv = ((UITableView *(*)(id, SEL))objc_msgSend)(page, @selector(tableView));
+            if ([tv isKindOfClass:[UITableView class]] && tv.window != nil) {
+                [tv reloadData];
+            }
         }
-    }
+    });
 }
 
 static void AMHook_rootViewDidLoad(id self, SEL _cmd) {
