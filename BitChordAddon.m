@@ -740,9 +740,11 @@ static NSString *BCDetectFormatLabel(NSURL *streamURL, NSDictionary * _Nullable 
 #pragma mark - Background Playback Engine (No Modal Pop-Up)
 
 static __weak id gBCActiveMiniPlayer = nil;
+static __weak id gBCActiveLiveCommands = nil;
 static BOOL gBCSpotifyNativeIsPaused = NO;
 static IMP gBCOrigShowPaused = NULL;
 static IMP gBCOrigRunCommand = NULL;
+static IMP gBCOrigLiveSetPaused = NULL;
 static IMP gBCOrigMiniDidMove = NULL;
 static IMP gBCOrigMiniStateChanged = NULL;
 static NSString *const kBCLastDebugStepKey = @"bc_last_debug_step";
@@ -791,6 +793,8 @@ static IMP gBCOrigShowChanged = NULL;
     id _endObserver;
     BOOL _sessionObserversInstalled;
     BOOL _spotifyNativePaused;
+    double _pendingSeekTarget;
+    NSTimeInterval _pendingSeekAt;
 }
 
 + (instancetype)shared {
@@ -1010,21 +1014,55 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
     return ((BOOL (*)(id, SEL))objc_msgSend)(now, pausedSel);
 }
 
-- (void)pauseSpotifyNativeIfNeeded {
-    id mini = gBCActiveMiniPlayer;
-    if (!mini || !gBCOrigRunCommand) return;
-    // Always query Spotify's real native paused state from SGNowPlayingStore on every track takeover
-    // so skipping to a new track never leaves both Spotify and the addon playing together.
-    BOOL nativePaused = BCSpotifyStoreReportsPaused();
-    if (nativePaused) {
-        _spotifyNativePaused = YES;
-        BCDebugStep(@"04_pause_skipped_already_paused");
-        return;
+static id BCLiveCommandsInstance(void) {
+    id live = gBCActiveLiveCommands;
+    if (live) return live;
+    Class cls = NSClassFromString(@"SGRPlayerLiveCommands");
+    if (!cls) return nil;
+    @try {
+        id inst = [[cls alloc] init];
+        if (inst && [inst respondsToSelector:NSSelectorFromString(@"setPaused:")]) {
+            gBCActiveLiveCommands = inst;
+            return inst;
+        }
+    } @catch (NSException *ex) {
+        NSLog(@"[BitChordAddon] SGRPlayerLiveCommands init exception: %@", ex);
     }
+    return nil;
+}
+
+- (void)pauseSpotifyNativeIfNeeded {
     _spotifyNativePaused = YES;
     BCDebugStep(@"04a_pause_spotify_start");
+    id live = BCLiveCommandsInstance();
+    SEL setPausedSel = NSSelectorFromString(@"setPaused:");
+    if (live && gBCOrigLiveSetPaused) {
+        @try {
+            // Explicit pause (never a blind toggle) so both streams cannot play at the same time.
+            ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, YES);
+            BCDebugStep(@"04b_pause_live_done");
+            return;
+        } @catch (NSException *ex) {
+            BCDebugStep([NSString stringWithFormat:@"04a_live_pause_ex:%@", ex.name]);
+            NSLog(@"[BitChordAddon] pauseSpotifyNativeIfNeeded live exception: %@", ex);
+        }
+    }
+    if (live && [live respondsToSelector:setPausedSel]) {
+        @try {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(live, setPausedSel, YES);
+            BCDebugStep(@"04b_pause_live_direct_done");
+            return;
+        } @catch (NSException *ex) {
+            BCDebugStep([NSString stringWithFormat:@"04a_live_direct_ex:%@", ex.name]);
+        }
+    }
+    // Fallback only if SGRPlayerLiveCommands is unavailable.
+    id mini = gBCActiveMiniPlayer;
+    if (!mini || !gBCOrigRunCommand || BCSpotifyStoreReportsPaused()) {
+        BCDebugStep(@"04_pause_fallback_skipped");
+        return;
+    }
     @try {
-        // Call original SGRMiniPlayer toggle directly (bypassing our hook) to pause Spotify's underlying audio.
         ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
             mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
     } @catch (NSException *ex) {
@@ -1035,10 +1073,28 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
 }
 
 - (void)resumeSpotifyNativeIfNeeded {
+    _spotifyNativePaused = NO;
+    _pendingSeekAt = 0;
+    _pendingSeekTarget = 0;
+    id live = BCLiveCommandsInstance();
+    SEL setPausedSel = NSSelectorFromString(@"setPaused:");
+    if (live && gBCOrigLiveSetPaused) {
+        @try {
+            ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, NO);
+            return;
+        } @catch (NSException *ex) {
+            NSLog(@"[BitChordAddon] resumeSpotifyNativeIfNeeded live exception: %@", ex);
+        }
+    }
+    if (live && [live respondsToSelector:setPausedSel]) {
+        @try {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(live, setPausedSel, NO);
+            return;
+        } @catch (NSException *ex) {}
+    }
     id mini = gBCActiveMiniPlayer;
     if (!mini || !gBCOrigRunCommand) return;
     if (!BCSpotifyStoreReportsPaused()) return;
-    _spotifyNativePaused = NO;
     @try {
         ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
             mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
@@ -1048,6 +1104,10 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
 }
 
 - (double)currentElapsedSeconds {
+    // Hold the requested seek target briefly so SGRPlayerScrubber doesn't snap back to 0:00 while HTTP FLAC seeks.
+    if (_pendingSeekAt > 0 && ([[NSDate date] timeIntervalSince1970] - _pendingSeekAt) < 1.2) {
+        return _pendingSeekTarget;
+    }
     AVPlayerItem *item = _player.currentItem;
     if (item && CMTIME_IS_NUMERIC(item.currentTime)) {
         double sec = CMTimeGetSeconds(item.currentTime);
@@ -1058,11 +1118,19 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
 
 - (void)seekToSeconds:(double)seconds {
     if (!_isAddonActive || !_player || !isfinite(seconds) || seconds < 0) return;
+    _pendingSeekTarget = seconds;
+    _pendingSeekAt = [[NSDate date] timeIntervalSince1970];
     CMTime target = CMTimeMakeWithSeconds(seconds, 600);
+    CMTime tol = CMTimeMakeWithSeconds(0.5, 600);
     __weak typeof(self) weakSelf = self;
-    [_player seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+    [_player seekToTime:target toleranceBefore:tol toleranceAfter:tol completionHandler:^(BOOL finished) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf updateSystemNowPlayingInfo];
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            if (finished) {
+                s->_pendingSeekAt = 0;
+            }
+            [s updateSystemNowPlayingInfo];
         });
     }];
 }
@@ -1133,9 +1201,12 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
         if (store && [store respondsToSelector:posSel]) {
             double spPos = ((double (*)(id, SEL))objc_msgSend)(store, posSel);
             if (spPos > 1.0 && spPos < 12.0 && isfinite(spPos)) {
+                _pendingSeekTarget = spPos;
+                _pendingSeekAt = [[NSDate date] timeIntervalSince1970];
+                CMTime tol = CMTimeMakeWithSeconds(0.5, 600);
                 [_player seekToTime:CMTimeMakeWithSeconds(spPos, 600)
-                    toleranceBefore:kCMTimeZero
-                     toleranceAfter:kCMTimeZero];
+                    toleranceBefore:tol
+                     toleranceAfter:tol];
             }
         }
     }
@@ -1470,7 +1541,22 @@ static NSString *BCBitDepthFromASBD(const AudioStreamBasicDescription *asbd) {
     info[@"sampleRate"]  = sampleRate ?: @"—";
     info[@"bitDepth"]    = bitDepth ?: @"—";
     info[@"channels"]    = channels ?: @"—";
-    info[@"bitrate"]     = bitrate ?: @"Buffering…";
+    if (!bitrate && sampleRate && bitDepth && channels) {
+        double srHz = 0;
+        if ([sampleRate containsString:@"kHz"]) srHz = [sampleRate doubleValue] * 1000.0;
+        int bits = [bitDepth intValue];
+        int ch = [channels containsString:@"Mono"] ? 1 : 2;
+        if (srHz > 0 && bits > 0 && ch > 0) {
+            double pcmKbps = (srHz * bits * ch) / 1000.0;
+            if ([codec isEqualToString:@"FLAC"] || [codec isEqualToString:@"ALAC"]) {
+                // Typical lossless compression ratio (~60–70% of raw PCM bitrate).
+                bitrate = [NSString stringWithFormat:@"~%.0f kbps (%@ est.)", pcmKbps * 0.65, codec];
+            } else if ([codec isEqualToString:@"PCM"]) {
+                bitrate = [NSString stringWithFormat:@"%.0f kbps (PCM)", pcmKbps];
+            }
+        }
+    }
+    info[@"bitrate"]     = bitrate ?: @"Live Stream";
     info[@"duration"]    = durationStr ?: @"—";
     return info;
 }
@@ -1532,6 +1618,23 @@ static BOOL BCHook_miniRunCommand(id self, SEL _cmd, NSInteger cmd, NSInteger di
     }
     if (orElse) orElse();
     return NO;
+}
+
+// - (void)setPaused:(BOOL)paused  [v20@0:8B16]
+static void BCHook_liveSetPaused(id self, SEL _cmd, BOOL paused) {
+    gBCActiveLiveCommands = self;
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        [engine setPaused:paused];
+        // Keep native Spotify explicitly paused whenever addon playback is active.
+        if (gBCOrigLiveSetPaused) {
+            ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(self, _cmd, YES);
+        }
+        return;
+    }
+    if (gBCOrigLiveSetPaused) {
+        ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(self, _cmd, paused);
+    }
 }
 
 #pragma mark - Auto-Resolver (Hooks SGNowPlayingStore -show:changed:)
@@ -1891,6 +1994,16 @@ static void BCInstallHooks(void) {
         if (mCmd) {
             gBCOrigRunCommand = method_getImplementation(mCmd);
             method_setImplementation(mCmd, (IMP)BCHook_miniRunCommand);
+        }
+    }
+
+    // 2b. Hook SGRPlayerLiveCommands -setPaused: for explicit native pause/resume (no blind toggle)
+    Class liveCmdClass = NSClassFromString(@"SGRPlayerLiveCommands");
+    if (liveCmdClass) {
+        Method mLivePaused = class_getInstanceMethod(liveCmdClass, NSSelectorFromString(@"setPaused:"));
+        if (mLivePaused) {
+            gBCOrigLiveSetPaused = method_getImplementation(mLivePaused);
+            method_setImplementation(mLivePaused, (IMP)BCHook_liveSetPaused);
         }
     }
 
