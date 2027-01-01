@@ -263,7 +263,7 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
     if (!key) return nil;
     NSString *path = [_cacheDir stringByAppendingPathComponent:key];
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    if (attrs && [attrs fileSize] > 4096) {
+    if (attrs && [attrs fileSize] > 65536) {
         // Touch modification date so LRU pruning keeps frequently replayed tracks
         [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:path error:nil];
         return [NSURL fileURLWithPath:path];
@@ -684,7 +684,13 @@ static NSString *BCDetectFormatLabel(NSURL *streamURL, NSDictionary * _Nullable 
                     NSDictionary *cd = (NSDictionary *)candidate;
                     NSString *cu = [cd[@"url"] isKindOfClass:[NSString class]] ? cd[@"url"] : nil;
                     if (cu.length == 0) continue;
+                    NSString *cuLow = cu.lowercaseString;
                     NSString *fmt = BCDetectFormatLabel([NSURL URLWithString:cu], cd) ?: @"";
+                    // AVPlayer on iOS cannot play MPEG-DASH (.mpd) manifests natively.
+                    if ([fmt isEqualToString:@"DASH"] || [fmt isEqualToString:@"MPD"] ||
+                        [cuLow containsString:@".mpd"] || [cuLow containsString:@"format=dash"]) {
+                        continue;
+                    }
                     BOOL isLossless = ([fmt isEqualToString:@"FLAC"] || [fmt isEqualToString:@"ALAC"] ||
                                        [fmt isEqualToString:@"WAV"] || [fmt isEqualToString:@"AIFF"]);
                     NSInteger bitrate = [cd[@"bitrate"] respondsToSelector:@selector(integerValue)] ? [cd[@"bitrate"] integerValue] : 0;
@@ -731,6 +737,13 @@ static NSString *BCDetectFormatLabel(NSURL *streamURL, NSDictionary * _Nullable 
         } else if (track.formatLabel.length == 0) {
             track.formatLabel = BCDetectFormatLabel(resolved, nil);
         }
+        NSString *resLow = resolved.absoluteString.lowercaseString ?: @"";
+        NSString *fmtUp = track.formatLabel.uppercaseString ?: @"";
+        if ([fmtUp isEqualToString:@"DASH"] || [fmtUp isEqualToString:@"MPD"] ||
+            [resLow containsString:@".mpd"] || [resLow containsString:@"format=dash"]) {
+            completion(nil, [self errorWithCode:415 message:@"DASH (.mpd) is not playable by AVPlayer."]);
+            return;
+        }
         completion(resolved, nil);
     }];
 }
@@ -745,6 +758,8 @@ static BOOL gBCSpotifyNativeIsPaused = NO;
 static IMP gBCOrigShowPaused = NULL;
 static IMP gBCOrigRunCommand = NULL;
 static IMP gBCOrigLiveSetPaused = NULL;
+static IMP gBCOrigNowPlayingPaused = NULL;
+static NSUInteger gBCWatchdogGen = 0;
 static IMP gBCOrigMiniDidMove = NULL;
 static IMP gBCOrigMiniStateChanged = NULL;
 static NSString *const kBCLastDebugStepKey = @"bc_last_debug_step";
@@ -1011,6 +1026,9 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
     id now = ((id (*)(id, SEL))objc_msgSend)(store, nowSel);
     SEL pausedSel = NSSelectorFromString(@"paused");
     if (!now || ![now respondsToSelector:pausedSel]) return gBCSpotifyNativeIsPaused;
+    if (gBCOrigNowPlayingPaused) {
+        return ((BOOL (*)(id, SEL))gBCOrigNowPlayingPaused)(now, pausedSel);
+    }
     return ((BOOL (*)(id, SEL))objc_msgSend)(now, pausedSel);
 }
 
@@ -1059,7 +1077,7 @@ static id BCLiveCommandsInstance(void) {
     // Fallback only if SGRPlayerLiveCommands is unavailable.
     id mini = gBCActiveMiniPlayer;
     if (!mini || !gBCOrigRunCommand || BCSpotifyStoreReportsPaused()) {
-        BCDebugStep(@"04_pause_fallback_skipped");
+        BCDebugStep(live ? @"04_pause_fb_skip_live" : @"04_pause_fb_skip_nolive");
         return;
     }
     @try {
@@ -1069,7 +1087,7 @@ static id BCLiveCommandsInstance(void) {
         BCDebugStep([NSString stringWithFormat:@"04a_pause_ex:%@", ex.name]);
         NSLog(@"[BitChordAddon] pauseSpotifyNativeIfNeeded exception: %@", ex);
     }
-    BCDebugStep(@"04b_pause_spotify_done");
+    BCDebugStep(live ? @"04b_pause_fb_live_err" : @"04b_pause_fb_nolive");
 }
 
 - (void)resumeSpotifyNativeIfNeeded {
@@ -1213,6 +1231,31 @@ static id BCLiveCommandsInstance(void) {
     BCDebugStep(@"12_avplayer_play");
     [_player play];
 
+    // Startup stall watchdog: if the stream hangs at 0:00 or fails to become ready in 6s,
+    // delete a corrupt local cache file (if used) and cleanly fall back to native Spotify.
+    NSUInteger myGen = ++gBCWatchdogGen;
+    NSURL *watchedPlaybackURL = playbackURL;
+    BOOL watchedFromCache = _lastPlayedFromCache;
+    __weak typeof(self) weakWatchSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakWatchSelf) s = weakWatchSelf;
+        if (!s || !s.isAddonActive || s.isPaused || gBCWatchdogGen != myGen) return;
+        AVPlayerItem *cur = s.player.currentItem;
+        if (!cur) return;
+        double curSec = CMTIME_IS_NUMERIC(cur.currentTime) ? CMTimeGetSeconds(cur.currentTime) : 0.0;
+        BOOL failed = (cur.status == AVPlayerItemStatusFailed);
+        BOOL stuck = (cur.status != AVPlayerItemStatusReadyToPlay) || (curSec < 0.15 && s.player.timeControlStatus != AVPlayerTimeControlStatusPlaying);
+        if (failed || stuck) {
+            BCDebugStep(failed ? @"16_watchdog_failed_fb" : @"16_watchdog_stuck_fb");
+            if (watchedFromCache && watchedPlaybackURL.isFileURL) {
+                [[NSFileManager defaultManager] removeItemAtURL:watchedPlaybackURL error:nil];
+            }
+            s.lastFallbackReason = failed ? @"Stream failed to decode" : @"Stream timed out buffering";
+            [s stop];
+            [s resumeSpotifyNativeIfNeeded];
+        }
+    });
+
     BCDebugStep(@"13_now_playing_info");
     [self updateSystemNowPlayingInfo];
     BCDebugStep(@"14_sync_mini_ui");
@@ -1299,6 +1342,13 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
 }
 
 - (void)stop {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stop];
+        });
+        return;
+    }
+    gBCWatchdogGen++;
     if (_timeObserver && _player) {
         @try {
             [_player removeTimeObserver:_timeObserver];
@@ -1308,15 +1358,23 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
         _timeObserver = nil;
     }
     if (_failObserver) {
-        [[NSNotificationCenter defaultCenter] removeObserver:_failObserver];
+        @try {
+            [[NSNotificationCenter defaultCenter] removeObserver:_failObserver];
+        } @catch (NSException *ex) {}
         _failObserver = nil;
     }
     if (_endObserver) {
-        [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+        @try {
+            [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+        } @catch (NSException *ex) {}
         _endObserver = nil;
     }
-    [_player pause];
-    [_player replaceCurrentItemWithPlayerItem:nil];
+    @try {
+        [_player pause];
+        [_player replaceCurrentItemWithPlayerItem:nil];
+    } @catch (NSException *ex) {
+        NSLog(@"[BitChordAddon] stop player exception: %@", ex);
+    }
     _activeTrack = nil;
     _cachedArtwork = nil;
     _cachedArtworkURL = nil;
@@ -1324,7 +1382,9 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
     _isPaused = YES;
     _spotifyNativePaused = NO;
     if (_remoteCommandsInstalled) {
-        [self setRemoteCommandsEnabled:NO];
+        @try {
+            [self setRemoteCommandsEnabled:NO];
+        } @catch (NSException *ex) {}
     }
     BCUpdateMiniPlayerBadge(gBCActiveMiniPlayer, NO, nil, nil);
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
@@ -1464,36 +1524,40 @@ static NSString *BCBitDepthFromASBD(const AudioStreamBasicDescription *asbd) {
     NSString *bitrate = nil;
     NSString *durationStr = nil;
 
-    // 1. Inspect audio track format description (ASBD) from CoreMedia
-    if (asset) {
-        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        AVAssetTrack *audioTrack = tracks.firstObject;
-        if (audioTrack) {
-            if (audioTrack.formatDescriptions.count > 0) {
-                CMFormatDescriptionRef fmtDesc = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
-                if (fmtDesc) {
-                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc);
-                    if (asbd) {
-                        codec = BCFormatNameForAudioID(asbd->mFormatID);
-                        if (asbd->mSampleRate > 0) {
-                            double khz = asbd->mSampleRate / 1000.0;
-                            if (fabs(khz - round(khz)) < 0.01) {
-                                sampleRate = [NSString stringWithFormat:@"%.0f kHz", khz];
-                            } else {
-                                sampleRate = [NSString stringWithFormat:@"%.1f kHz", khz];
+    // 1. Inspect audio track format description (ASBD) from CoreMedia (only when already loaded to avoid main-thread stalls/crashes during rapid skipping)
+    if (asset && item.status == AVPlayerItemStatusReadyToPlay) {
+        @try {
+            if ([asset statusOfValueForKey:@"tracks" error:nil] == AVKeyValueStatusLoaded) {
+                NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+                AVAssetTrack *audioTrack = tracks.firstObject;
+                if (audioTrack && audioTrack.formatDescriptions.count > 0) {
+                    CMFormatDescriptionRef fmtDesc = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
+                    if (fmtDesc) {
+                        const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc);
+                        if (asbd) {
+                            codec = BCFormatNameForAudioID(asbd->mFormatID);
+                            if (asbd->mSampleRate > 0) {
+                                double khz = asbd->mSampleRate / 1000.0;
+                                if (fabs(khz - round(khz)) < 0.01) {
+                                    sampleRate = [NSString stringWithFormat:@"%.0f kHz", khz];
+                                } else {
+                                    sampleRate = [NSString stringWithFormat:@"%.1f kHz", khz];
+                                }
                             }
+                            NSString *bd = BCBitDepthFromASBD(asbd);
+                            if (![bd isEqualToString:@"—"]) bitDepth = bd;
+                            if (asbd->mChannelsPerFrame == 1) channels = @"Mono (1 ch)";
+                            else if (asbd->mChannelsPerFrame == 2) channels = @"Stereo (2 ch)";
+                            else if (asbd->mChannelsPerFrame > 0) channels = [NSString stringWithFormat:@"%u ch", (unsigned int)asbd->mChannelsPerFrame];
                         }
-                        NSString *bd = BCBitDepthFromASBD(asbd);
-                        if (![bd isEqualToString:@"—"]) bitDepth = bd;
-                        if (asbd->mChannelsPerFrame == 1) channels = @"Mono (1 ch)";
-                        else if (asbd->mChannelsPerFrame == 2) channels = @"Stereo (2 ch)";
-                        else if (asbd->mChannelsPerFrame > 0) channels = [NSString stringWithFormat:@"%u ch", (unsigned int)asbd->mChannelsPerFrame];
+                    }
+                    if (audioTrack.estimatedDataRate > 0) {
+                        bitrate = [NSString stringWithFormat:@"%.0f kbps", audioTrack.estimatedDataRate / 1000.0];
                     }
                 }
             }
-            if (audioTrack.estimatedDataRate > 0) {
-                bitrate = [NSString stringWithFormat:@"%.0f kbps", audioTrack.estimatedDataRate / 1000.0];
-            }
+        } @catch (NSException *ex) {
+            NSLog(@"[BitChordAddon] currentAudioDetails exception: %@", ex);
         }
     }
 
@@ -1878,6 +1942,17 @@ static IMP gBCOrigStorePosition = NULL;
 static IMP gBCOrigStoreRate = NULL;
 static IMP gBCOrigStoreExpectPos = NULL;
 
+static BOOL BCHook_nowPlayingPaused(id self, SEL _cmd) {
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        return engine.isPaused;
+    }
+    if (gBCOrigNowPlayingPaused) {
+        return ((BOOL (*)(id, SEL))gBCOrigNowPlayingPaused)(self, _cmd);
+    }
+    return NO;
+}
+
 static double BCHook_storePosition(id self, SEL _cmd) {
     BCPlaybackEngine *engine = [BCPlaybackEngine shared];
     if (engine.isAddonActive) {
@@ -2004,6 +2079,16 @@ static void BCInstallHooks(void) {
         if (mLivePaused) {
             gBCOrigLiveSetPaused = method_getImplementation(mLivePaused);
             method_setImplementation(mLivePaused, (IMP)BCHook_liveSetPaused);
+        }
+    }
+
+    // 2c. Hook SGNowPlaying -paused so full-screen transport shows Pause (||) while addon audio plays
+    Class nowPlayingClass = NSClassFromString(@"SGNowPlaying");
+    if (nowPlayingClass) {
+        Method mNPPaused = class_getInstanceMethod(nowPlayingClass, NSSelectorFromString(@"paused"));
+        if (mNPPaused) {
+            gBCOrigNowPlayingPaused = method_getImplementation(mNPPaused);
+            method_setImplementation(mNPPaused, (IMP)BCHook_nowPlayingPaused);
         }
     }
 
@@ -2364,8 +2449,12 @@ static void BCInstallHooks(void) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (!_showingSearch && indexPath.section == 0 && indexPath.row == 4) {
         [[BCCacheManager shared] clearCache];
+        __weak UITableView *weakTV = tableView;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+            UITableView *tv = weakTV;
+            if (tv && tv.window && [tv numberOfSections] > indexPath.section && [tv numberOfRowsInSection:indexPath.section] > indexPath.row) {
+                [tv reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+            }
         });
         return;
     }
@@ -2417,9 +2506,14 @@ static void BCInstallHooks(void) {
         return;
     }
     if (!_showingSearch && indexPath.section == 1 && !tableView.isEditing) {
+        if (indexPath.row < 0 || indexPath.row >= (NSInteger)_manifestURLs.count) return;
         NSString *u = _manifestURLs[indexPath.row];
         BCSetAddonEnabled(u, !BCIsAddonEnabled(u));
-        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        if ([tableView numberOfSections] > 1 && [tableView numberOfRowsInSection:1] > indexPath.row) {
+            [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        } else {
+            [tableView reloadData];
+        }
         return;
     }
     if (!_showingSearch) return;
@@ -2476,6 +2570,7 @@ static void BCInstallHooks(void) {
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle == UITableViewCellEditingStyleDelete && !_showingSearch && indexPath.section == 1) {
+        if (indexPath.row < 0 || indexPath.row >= (NSInteger)_manifestURLs.count) return;
         NSString *u = _manifestURLs[indexPath.row];
         [[BCAddonStore shared] removeManifestURL:u];
         [_manifestURLs removeObjectAtIndex:indexPath.row];
