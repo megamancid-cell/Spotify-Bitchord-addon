@@ -25,6 +25,7 @@ static NSString *const kBCKeychainAccount = @"configured_addon_manifests";
 static NSString *const kBCUserAgent = @"BitChordAddonCompanion/1.0 (iOS)";
 static NSString *const kBCAutoResolveKey = @"bc_auto_resolve_enabled"; // Default: NO
 static NSString *const kBCShowSourceBadgeKey = @"bc_show_source_badge"; // Default: YES
+static NSString *const kBCLosslessFirstKey = @"bc_lossless_first"; // Default: NO
 static NSString *const kBCPreferredQualityKey = @"bc_preferred_quality"; // 0=Lossless, 1=High, 2=Data Saver
 static NSString *const kBCDisabledAddonsKey = @"bc_disabled_addons";
 
@@ -48,6 +49,14 @@ static BOOL BCIsShowSourceBadgeEnabled(void) {
 
 static void BCSetShowSourceBadgeEnabled(BOOL enabled) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBCShowSourceBadgeKey];
+}
+
+static BOOL BCIsLosslessFirstEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kBCLosslessFirstKey];
+}
+
+static void BCSetLosslessFirstEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBCLosslessFirstKey];
 }
 
 static NSInteger BCPreferredQuality(void) {
@@ -760,6 +769,9 @@ static IMP gBCOrigShowChanged = NULL;
 - (void)setPaused:(BOOL)paused;
 - (void)stop;
 - (void)pauseSpotifyNativeIfNeeded;
+- (void)resumeSpotifyNativeIfNeeded;
+- (double)currentElapsedSeconds;
+- (void)seekToSeconds:(double)seconds;
 - (NSDictionary<NSString *, NSString *> *)currentAudioDetails;
 - (void)syncMiniPlayerUI;
 - (void)updateSystemNowPlayingInfo;
@@ -1017,6 +1029,39 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
     BCDebugStep(@"04b_pause_spotify_done");
 }
 
+- (void)resumeSpotifyNativeIfNeeded {
+    id mini = gBCActiveMiniPlayer;
+    if (!mini || !gBCOrigRunCommand) return;
+    if (!BCSpotifyStoreReportsPaused()) return;
+    _spotifyNativePaused = NO;
+    @try {
+        ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+            mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
+    } @catch (NSException *ex) {
+        NSLog(@"[BitChordAddon] resumeSpotifyNativeIfNeeded exception: %@", ex);
+    }
+}
+
+- (double)currentElapsedSeconds {
+    AVPlayerItem *item = _player.currentItem;
+    if (item && CMTIME_IS_NUMERIC(item.currentTime)) {
+        double sec = CMTimeGetSeconds(item.currentTime);
+        if (sec >= 0 && isfinite(sec)) return sec;
+    }
+    return 0.0;
+}
+
+- (void)seekToSeconds:(double)seconds {
+    if (!_isAddonActive || !_player || !isfinite(seconds) || seconds < 0) return;
+    CMTime target = CMTimeMakeWithSeconds(seconds, 600);
+    __weak typeof(self) weakSelf = self;
+    [_player seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf updateSystemNowPlayingInfo];
+        });
+    }];
+}
+
 - (void)playTrack:(BCTrack *)track streamURL:(NSURL *)streamURL {
     if (!track || !streamURL) return;
     if (![NSThread isMainThread]) {
@@ -1047,8 +1092,14 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
     }
     BCDebugStep(@"07_avplayer_item");
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playbackURL];
+    if (@available(iOS 10.0, *)) {
+        item.preferredForwardBufferDuration = 1.5;
+    }
     if (!_player) {
         _player = [AVPlayer playerWithPlayerItem:item];
+        if (@available(iOS 10.0, *)) {
+            _player.automaticallyWaitsToMinimizeStalling = NO;
+        }
     } else {
         [_player replaceCurrentItemWithPlayerItem:item];
     }
@@ -1069,6 +1120,20 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
     [self installTimeAndFailureObserversForItem:item];
     BCDebugStep(@"11_artwork");
     [self fetchArtworkIfNeededForTrack:track];
+    // Sync start position with Spotify if it already played 1.0–12.0s while resolving, so handoff feels seamless.
+    Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+    if (storeCls && [storeCls respondsToSelector:@selector(shared)]) {
+        id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
+        SEL posSel = NSSelectorFromString(@"position");
+        if (store && [store respondsToSelector:posSel]) {
+            double spPos = ((double (*)(id, SEL))objc_msgSend)(store, posSel);
+            if (spPos > 1.0 && spPos < 12.0 && isfinite(spPos)) {
+                [_player seekToTime:CMTimeMakeWithSeconds(spPos, 600)
+                    toleranceBefore:kCMTimeZero
+                     toleranceAfter:kCMTimeZero];
+            }
+        }
+    }
     BCDebugStep(@"12_avplayer_play");
     [_player play];
 
@@ -1356,12 +1421,15 @@ static NSString *BCBitDepthFromASBD(const AudioStreamBasicDescription *asbd) {
         }
     }
 
-    // 2. Fall back to AVPlayerItemAccessLog for live streaming bitrate (HLS/DASH)
+    // 2. Fall back to AVPlayerItemAccessLog for live streaming bitrate (prefer indicatedBitrate;
+    //    observedBitrate measures burst TCP download speed and can show 40,000+ kbps on fast connections).
     if (!bitrate && item.accessLog.events.count > 0) {
         AVPlayerItemAccessLogEvent *ev = item.accessLog.events.lastObject;
-        double bps = ev.indicatedBitrate > 0 ? ev.indicatedBitrate : ev.observedBitrate;
-        if (bps > 0 && isfinite(bps)) {
+        double bps = ev.indicatedBitrate;
+        if (bps > 0 && isfinite(bps) && bps < 10000000.0) {
             bitrate = [NSString stringWithFormat:@"%.0f kbps", bps / 1000.0];
+        } else if (ev.indicatedAverageBitrate > 0 && isfinite(ev.indicatedAverageBitrate) && ev.indicatedAverageBitrate < 10000000.0) {
+            bitrate = [NSString stringWithFormat:@"%.0f kbps", ev.indicatedAverageBitrate / 1000.0];
         }
     }
 
@@ -1464,10 +1532,96 @@ static BOOL BCHook_miniRunCommand(id self, SEL _cmd, NSInteger cmd, NSInteger di
 #pragma mark - Auto-Resolver (Hooks SGNowPlayingStore -show:changed:)
 
 static NSString *gBCLastResolvedKey = nil;
+static NSMutableDictionary<NSString *, NSDictionary *> *gBCPreresolvedByKey = nil;
+static NSMutableSet<NSString *> *gBCPreresolveInFlight = nil;
+static BOOL gBCLosslessFirstPausedForKey = NO;
+
+static void BCPreresolveEnsureMaps(void) {
+    if (!gBCPreresolvedByKey) gBCPreresolvedByKey = [NSMutableDictionary dictionary];
+    if (!gBCPreresolveInFlight) gBCPreresolveInFlight = [NSMutableSet set];
+}
+
+static void BCPreresolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *query) {
+    if (!BCIsAutoResolveEnabled() || idx >= manifestURLs.count) {
+        [gBCPreresolveInFlight removeObject:trackKey];
+        return;
+    }
+    NSString *urlStr = manifestURLs[idx];
+    if (!BCIsAddonEnabled(urlStr)) {
+        BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+        return;
+    }
+    [[BCClient shared] fetchManifest:urlStr completion:^(BCAddon *addon, NSError *err) {
+        if (!addon || !BCIsAutoResolveEnabled()) {
+            BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+            return;
+        }
+        [[BCClient shared] searchAddon:addon query:query completion:^(NSArray<BCTrack *> *tracks, NSError *searchErr) {
+            BCTrack *match = tracks.firstObject;
+            if (!match) {
+                BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                return;
+            }
+            [[BCClient shared] resolveStreamForTrack:match completion:^(NSURL *streamURL, NSError *streamErr) {
+                if (!streamURL || streamErr) {
+                    BCPreresolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                    return;
+                }
+                BCPreresolveEnsureMaps();
+                if (gBCPreresolvedByKey.count > 12) {
+                    [gBCPreresolvedByKey removeAllObjects];
+                }
+                gBCPreresolvedByKey[trackKey] = @{@"track": match, @"url": streamURL};
+                [gBCPreresolveInFlight removeObject:trackKey];
+                // Warm the disk cache in background so skipping switches instantaneously.
+                [[BCCacheManager shared] cacheStreamURLInBackground:streamURL];
+            }];
+        }];
+    }];
+}
+
+static void BCPreresolveUpcomingFromState(id state) {
+    if (!BCIsAutoResolveEnabled() || !state) return;
+    SEL aheadSel = NSSelectorFromString(@"ahead");
+    if (![state respondsToSelector:aheadSel]) return;
+    id aheadObj = ((id (*)(id, SEL))objc_msgSend)(state, aheadSel);
+    if (![aheadObj isKindOfClass:[NSArray class]]) return;
+    NSArray *ahead = (NSArray *)aheadObj;
+    if (ahead.count == 0) return;
+
+    id nextTrack = ahead.firstObject;
+    if (!nextTrack) return;
+    id (*msgObj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    NSString *uri = [nextTrack respondsToSelector:@selector(uri)] ? msgObj(nextTrack, @selector(uri)) : nil;
+    NSString *title = [nextTrack respondsToSelector:@selector(title)] ? msgObj(nextTrack, @selector(title)) : nil;
+    NSString *artist = [nextTrack respondsToSelector:NSSelectorFromString(@"artistLine")] ? msgObj(nextTrack, NSSelectorFromString(@"artistLine")) : nil;
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
+    NSString *key = ([uri isKindOfClass:[NSString class]] && uri.length > 0)
+        ? uri
+        : [NSString stringWithFormat:@"%@|%@", title, [artist isKindOfClass:[NSString class]] ? artist : @""];
+
+    BCPreresolveEnsureMaps();
+    if (gBCPreresolvedByKey[key] || [gBCPreresolveInFlight containsObject:key]) return;
+    NSArray<NSString *> *urls = [[BCAddonStore shared] savedManifestURLs];
+    if (urls.count == 0) return;
+    [gBCPreresolveInFlight addObject:key];
+    NSString *query = ([artist isKindOfClass:[NSString class]] && artist.length > 0)
+        ? [NSString stringWithFormat:@"%@ %@", title, artist]
+        : title;
+    BCPreresolveTrackAtIndex(urls, 0, key, query);
+}
 
 static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteger idx, NSString *trackKey, NSString *query) {
-    if (!BCIsAutoResolveEnabled() || idx >= manifestURLs.count) return;
+    if (!BCIsAutoResolveEnabled()) return;
     if (![gBCLastResolvedKey isEqualToString:trackKey]) return;
+    if (idx >= manifestURLs.count) {
+        // No addon matched or all timed out: if Lossless-first paused Spotify, resume native playback cleanly.
+        if (gBCLosslessFirstPausedForKey) {
+            gBCLosslessFirstPausedForKey = NO;
+            [[BCPlaybackEngine shared] resumeSpotifyNativeIfNeeded];
+        }
+        return;
+    }
 
     NSString *urlStr = manifestURLs[idx];
     if (!BCIsAddonEnabled(urlStr)) {
@@ -1504,6 +1658,7 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
                 if (idx == 0) {
                     [BCPlaybackEngine shared].lastFallbackReason = nil;
                 }
+                gBCLosslessFirstPausedForKey = NO;
                 BCDebugStep([NSString stringWithFormat:@"02_resolved:%@", match.formatLabel ?: @"audio"]);
                 // Play directly in the background AVPlayer wired to SGRMiniPlayer (no pop-up sheet).
                 [[BCPlaybackEngine shared] playTrack:match streamURL:streamURL];
@@ -1514,11 +1669,32 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
 
 static void BCAutoResolveTrack(NSString *trackKey, NSString *title, NSString *artist) {
     if (!BCIsAutoResolveEnabled()) return;
+    BCPreresolveEnsureMaps();
+    NSDictionary *ready = gBCPreresolvedByKey[trackKey];
+    if (ready) {
+        BCTrack *readyTrack = ready[@"track"];
+        NSURL *readyURL = ready[@"url"];
+        [gBCPreresolvedByKey removeObjectForKey:trackKey];
+        if (readyTrack && readyURL) {
+            gBCLosslessFirstPausedForKey = NO;
+            BCDebugStep(@"02_preresolved_hit");
+            [[BCPlaybackEngine shared] playTrack:readyTrack streamURL:readyURL];
+            return;
+        }
+    }
+
     NSArray<NSString *> *manifestURLs = [[BCAddonStore shared] savedManifestURLs];
     if (manifestURLs.count == 0) return;
 
     NSString *query = artist.length > 0 ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
     if (query.length == 0) return;
+
+    if (BCIsLosslessFirstEnabled()) {
+        gBCLosslessFirstPausedForKey = YES;
+        [[BCPlaybackEngine shared] pauseSpotifyNativeIfNeeded];
+    } else {
+        gBCLosslessFirstPausedForKey = NO;
+    }
 
     BCAutoResolveTrackAtIndex(manifestURLs, 0, trackKey, query);
 }
@@ -1582,6 +1758,44 @@ static void BCHandleNowPlayingState(id state) {
 
     BCDebugStep(@"01_autoresolve_start");
     BCAutoResolveTrack(key, title, artist ?: @"");
+    BCPreresolveUpcomingFromState(state);
+}
+
+static IMP gBCOrigStorePosition = NULL;
+static IMP gBCOrigStoreRate = NULL;
+static IMP gBCOrigStoreExpectPos = NULL;
+
+static double BCHook_storePosition(id self, SEL _cmd) {
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        return [engine currentElapsedSeconds];
+    }
+    if (gBCOrigStorePosition) {
+        return ((double (*)(id, SEL))gBCOrigStorePosition)(self, _cmd);
+    }
+    return 0.0;
+}
+
+static double BCHook_storeRate(id self, SEL _cmd) {
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        return engine.isPaused ? 0.0 : 1.0;
+    }
+    if (gBCOrigStoreRate) {
+        return ((double (*)(id, SEL))gBCOrigStoreRate)(self, _cmd);
+    }
+    return 0.0;
+}
+
+static void BCHook_storeExpectPosition(id self, SEL _cmd, double pos) {
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        [engine seekToSeconds:pos];
+        return;
+    }
+    if (gBCOrigStoreExpectPos) {
+        ((void (*)(id, SEL, double))gBCOrigStoreExpectPos)(self, _cmd, pos);
+    }
 }
 
 static void BCHook_showChanged(id self, SEL _cmd, id state, NSUInteger mask) {
@@ -1620,13 +1834,28 @@ static void BCInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
 
-    // 1. Hook SGNowPlayingStore -show:changed:
+    // 1. Hook SGNowPlayingStore -show:changed:, -position, -rate, -expectPosition:
     Class storeClass = NSClassFromString(@"SGNowPlayingStore");
     if (storeClass) {
         Method m = class_getInstanceMethod(storeClass, NSSelectorFromString(@"show:changed:"));
         if (m) {
             gBCOrigShowChanged = method_getImplementation(m);
             method_setImplementation(m, (IMP)BCHook_showChanged);
+        }
+        Method mPos = class_getInstanceMethod(storeClass, NSSelectorFromString(@"position"));
+        if (mPos) {
+            gBCOrigStorePosition = method_getImplementation(mPos);
+            method_setImplementation(mPos, (IMP)BCHook_storePosition);
+        }
+        Method mRate = class_getInstanceMethod(storeClass, NSSelectorFromString(@"rate"));
+        if (mRate) {
+            gBCOrigStoreRate = method_getImplementation(mRate);
+            method_setImplementation(mRate, (IMP)BCHook_storeRate);
+        }
+        Method mSeek = class_getInstanceMethod(storeClass, NSSelectorFromString(@"expectPosition:"));
+        if (mSeek) {
+            gBCOrigStoreExpectPos = method_getImplementation(mSeek);
+            method_setImplementation(mSeek, (IMP)BCHook_storeExpectPosition);
         }
     }
 
@@ -1701,7 +1930,9 @@ static void BCInstallHooks(void) {
     }
     UIBarButtonItem *addBtn = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addAddonTapped)];
-    self.navigationItem.rightBarButtonItems = @[addBtn, self.editButtonItem];
+    UIBarButtonItem *editBtn = [[UIBarButtonItem alloc]
+        initWithTitle:@"Edit" style:UIBarButtonItemStylePlain target:self action:@selector(toggleReorderTapped:)];
+    self.navigationItem.rightBarButtonItems = @[addBtn, editBtn];
 
     _searchBar = [[UISearchBar alloc] init];
     _searchBar.placeholder = @"Search configured addons...";
@@ -1715,6 +1946,13 @@ static void BCInstallHooks(void) {
     self.refreshControl = rc;
 
     [self reloadSavedAddons];
+}
+
+- (void)toggleReorderTapped:(UIBarButtonItem *)sender {
+    BOOL nextEditing = !self.tableView.isEditing;
+    [self.tableView setEditing:nextEditing animated:YES];
+    sender.title = nextEditing ? @"Done" : @"Edit";
+    sender.style = nextEditing ? UIBarButtonItemStyleDone : UIBarButtonItemStylePlain;
 }
 
 - (void)closeTapped {
@@ -1738,6 +1976,10 @@ static void BCInstallHooks(void) {
     BCSetShowSourceBadgeEnabled(sender.isOn);
     [[BCPlaybackEngine shared] updateSystemNowPlayingInfo];
     [[BCPlaybackEngine shared] syncMiniPlayerUI];
+}
+
+- (void)losslessFirstToggled:(UISwitch *)sender {
+    BCSetLosslessFirstEnabled(sender.isOn);
 }
 
 - (void)qualityChanged:(UISegmentedControl *)sender {
@@ -1858,8 +2100,8 @@ static void BCInstallHooks(void) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (_showingSearch) return _results.count;
-    // Section 0: 0=Auto-resolve, 1=Source badge, 2=Preferred Quality, 3=Clear Cache, (4=Stream Info, 5=Stop Addon Playback)
-    if (section == 0) return [BCPlaybackEngine shared].isAddonActive ? 6 : 4;
+    // Section 0: 0=Auto-resolve, 1=Source badge, 2=Lossless-first, 3=Quality, 4=Clear Cache, (5=Stream Info, 6=Stop Addon Playback)
+    if (section == 0) return [BCPlaybackEngine shared].isAddonActive ? 7 : 5;
     return _manifestURLs.count;
 }
 
@@ -1908,18 +2150,27 @@ static void BCInstallHooks(void) {
         } else if (indexPath.row == 2) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"Lossless-first mode";
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = BCIsLosslessFirstEnabled();
+            [toggle addTarget:self action:@selector(losslessFirstToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            return cell;
+        } else if (indexPath.row == 3) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"Quality";
             UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Lossless", @"High", @"Data"]];
             seg.selectedSegmentIndex = BCPreferredQuality();
             [seg addTarget:self action:@selector(qualityChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
             return cell;
-        } else if (indexPath.row == 3) {
+        } else if (indexPath.row == 4) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
             cell.textLabel.text = @"Clear Audio Cache";
             cell.detailTextLabel.text = [[BCCacheManager shared] formattedCacheSize];
             return cell;
-        } else if (indexPath.row == 4) {
+        } else if (indexPath.row == 5) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
             BCPlaybackEngine *engine = [BCPlaybackEngine shared];
             cell.textLabel.text = @"Stream Info";
@@ -1952,6 +2203,7 @@ static void BCInstallHooks(void) {
         cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
+        if (indexPath.row >= (NSInteger)_manifestURLs.count) return cell;
         NSString *u = _manifestURLs[indexPath.row];
         BCAddon *a = _addonsByURL[u];
         NSDictionary *h = _healthByURL[u];
@@ -1979,6 +2231,7 @@ static void BCInstallHooks(void) {
             cell.accessoryView = [self healthDotWithColor:[UIColor systemGrayColor]];
         }
         cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.editingAccessoryView = nil;
         cell.showsReorderControl = YES;
     }
     return cell;
@@ -1986,14 +2239,14 @@ static void BCInstallHooks(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 3) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 4) {
         [[BCCacheManager shared] clearCache];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
         });
         return;
     }
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 4) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 5) {
         NSString *(^buildMsg)(void) = ^NSString * {
             BCPlaybackEngine *engine = [BCPlaybackEngine shared];
             BCTrack *t = engine.activeTrack;
@@ -2035,7 +2288,7 @@ static void BCInstallHooks(void) {
         [self presentViewController:info animated:YES completion:nil];
         return;
     }
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 5) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 6) {
         [[BCPlaybackEngine shared] stop];
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationAutomatic];
         return;
@@ -2069,6 +2322,14 @@ static void BCInstallHooks(void) {
 
 - (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
     return !_showingSearch && indexPath.section == 1;
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return (!_showingSearch && indexPath.section == 1) ? UITableViewCellEditingStyleDelete : UITableViewCellEditingStyleNone;
+}
+
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
+    return (!_showingSearch && indexPath.section == 1);
 }
 
 - (NSIndexPath *)tableView:(UITableView *)tableView targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)sourceIndexPath toProposedIndexPath:(NSIndexPath *)proposedDestinationIndexPath {
