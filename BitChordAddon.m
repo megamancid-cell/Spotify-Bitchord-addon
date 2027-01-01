@@ -1121,7 +1121,8 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
             NSString *uri = [NSString stringWithFormat:@"bitchord:%@", _activeTrack.trackID ?: @""];
             NSArray *artists = _activeTrack.artist.length > 0 ? @[_activeTrack.artist] : @[];
             id (*msgInit)(id, SEL, id, id, id, id, id, id, id, BOOL) = (id (*)(id, SEL, id, id, id, id, id, id, id, BOOL))objc_msgSend;
-            id sgTrack = msgInit(allocated, initSel, uri, _activeTrack.trackID ?: @"", _activeTrack.title ?: @"", artists, _activeTrack.album ?: @"", @"", _activeTrack.artworkURL ?: @"", NO);
+            NSURL *imgURL = _activeTrack.artworkURL.length > 0 ? [NSURL URLWithString:_activeTrack.artworkURL] : nil;
+            id sgTrack = msgInit(allocated, initSel, uri, _activeTrack.trackID ?: @"", _activeTrack.title ?: @"", artists, _activeTrack.album ?: @"", @"", imgURL, NO);
             if (sgTrack) {
                 ((void (*)(id, SEL, id))objc_msgSend)(mini, showTitleSel, sgTrack);
             }
