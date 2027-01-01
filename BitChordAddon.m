@@ -13,8 +13,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -22,6 +24,9 @@ static NSString *const kBCKeychainService = @"com.local.spotifyglass.bitchordadd
 static NSString *const kBCKeychainAccount = @"configured_addon_manifests";
 static NSString *const kBCUserAgent = @"BitChordAddonCompanion/1.0 (iOS)";
 static NSString *const kBCAutoResolveKey = @"bc_auto_resolve_enabled"; // Default: NO
+static NSString *const kBCShowSourceBadgeKey = @"bc_show_source_badge"; // Default: YES
+static NSString *const kBCPreferredQualityKey = @"bc_preferred_quality"; // 0=Lossless, 1=High, 2=Data Saver
+static NSString *const kBCDisabledAddonsKey = @"bc_disabled_addons";
 
 #pragma mark - Settings Helper
 
@@ -31,6 +36,50 @@ static BOOL BCIsAutoResolveEnabled(void) {
 
 static void BCSetAutoResolveEnabled(BOOL enabled) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBCAutoResolveKey];
+}
+
+static BOOL BCIsShowSourceBadgeEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kBCShowSourceBadgeKey] == nil) {
+        return YES;
+    }
+    return [ud boolForKey:kBCShowSourceBadgeKey];
+}
+
+static void BCSetShowSourceBadgeEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBCShowSourceBadgeKey];
+}
+
+static NSInteger BCPreferredQuality(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kBCPreferredQualityKey] == nil) {
+        return 0; // Default: Lossless
+    }
+    NSInteger val = [ud integerForKey:kBCPreferredQualityKey];
+    return (val >= 0 && val <= 2) ? val : 0;
+}
+
+static void BCSetPreferredQuality(NSInteger quality) {
+    NSInteger clamped = (quality >= 0 && quality <= 2) ? quality : 0;
+    [[NSUserDefaults standardUserDefaults] setInteger:clamped forKey:kBCPreferredQualityKey];
+}
+
+static BOOL BCIsAddonEnabled(NSString *manifestURL) {
+    if (manifestURL.length == 0) return NO;
+    NSArray *disabled = [[NSUserDefaults standardUserDefaults] arrayForKey:kBCDisabledAddonsKey];
+    return ![disabled containsObject:manifestURL];
+}
+
+static void BCSetAddonEnabled(NSString *manifestURL, BOOL enabled) {
+    if (manifestURL.length == 0) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableArray *disabled = [[ud arrayForKey:kBCDisabledAddonsKey] mutableCopy] ?: [NSMutableArray array];
+    if (enabled) {
+        [disabled removeObject:manifestURL];
+    } else if (![disabled containsObject:manifestURL]) {
+        [disabled addObject:manifestURL];
+    }
+    [ud setObject:[disabled copy] forKey:kBCDisabledAddonsKey];
 }
 
 #pragma mark - Models
@@ -54,6 +103,8 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
 @property (nonatomic, copy) NSString *artist;
 @property (nonatomic, copy) NSString *album;
 @property (nonatomic, copy) NSString *directStreamURL;
+@property (nonatomic, copy) NSString *artworkURL;
+@property (nonatomic, copy) NSString *formatLabel;
 @property (nonatomic, strong) BCAddon *addon;
 @end
 
@@ -67,6 +118,7 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
 - (NSArray<NSString *> *)savedManifestURLs;
 - (void)addManifestURL:(NSString *)urlString;
 - (void)removeManifestURL:(NSString *)urlString;
+- (void)saveManifestURLs:(NSArray<NSString *> *)urls;
 @end
 
 @implementation BCAddonStore
@@ -133,6 +185,167 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
 
 @end
 
+#pragma mark - Lightweight Audio Disk Cache (250 MB cap)
+
+static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
+
+@interface BCCacheManager : NSObject
++ (instancetype)shared;
+- (nullable NSURL *)cachedFileURLForStreamURL:(NSURL *)streamURL;
+- (void)cacheStreamURLInBackground:(NSURL *)streamURL;
+- (unsigned long long)totalCacheSizeBytes;
+- (NSString *)formattedCacheSize;
+- (void)clearCache;
+@end
+
+@implementation BCCacheManager {
+    NSString *_cacheDir;
+    dispatch_queue_t _ioQueue;
+    NSMutableSet<NSString *> *_inFlightKeys;
+}
+
++ (instancetype)shared {
+    static BCCacheManager *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[BCCacheManager alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        _cacheDir = [paths.firstObject stringByAppendingPathComponent:@"BitChordAddonCache"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+        _ioQueue = dispatch_queue_create("com.local.bitchordaddon.cache", DISPATCH_QUEUE_SERIAL);
+        _inFlightKeys = [NSMutableSet set];
+    }
+    return self;
+}
+
+- (NSString *)cacheKeyForURL:(NSURL *)url {
+    const char *str = url.absoluteString.UTF8String;
+    if (!str) return nil;
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(str, (CC_LONG)strlen(str), hash);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", hash[i]];
+    }
+    NSString *ext = url.pathExtension.lowercaseString;
+    if (ext.length > 0 && ext.length <= 5 && ![ext isEqualToString:@"m3u8"]) {
+        return [hex stringByAppendingPathExtension:ext];
+    }
+    return [hex stringByAppendingPathExtension:@"audio"];
+}
+
+- (nullable NSURL *)cachedFileURLForStreamURL:(NSURL *)streamURL {
+    if (!streamURL || streamURL.isFileURL) return streamURL;
+    NSString *ext = streamURL.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"m3u8"]) return nil;
+    NSString *key = [self cacheKeyForURL:streamURL];
+    if (!key) return nil;
+    NSString *path = [_cacheDir stringByAppendingPathComponent:key];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    if (attrs && [attrs fileSize] > 4096) {
+        // Touch modification date so LRU pruning keeps frequently replayed tracks
+        [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:path error:nil];
+        return [NSURL fileURLWithPath:path];
+    }
+    return nil;
+}
+
+- (void)cacheStreamURLInBackground:(NSURL *)streamURL {
+    if (!streamURL || streamURL.isFileURL) return;
+    NSString *ext = streamURL.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"m3u8"] || [streamURL.absoluteString.lowercaseString containsString:@"m3u8"]) return;
+    NSString *key = [self cacheKeyForURL:streamURL];
+    if (!key) return;
+    NSString *destPath = [_cacheDir stringByAppendingPathComponent:key];
+
+    dispatch_async(_ioQueue, ^{
+        if ([[NSFileManager defaultManager] fileExistsAtPath:destPath]) return;
+        if ([_inFlightKeys containsObject:key]) return;
+        [_inFlightKeys addObject:key];
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 10.0;
+        cfg.timeoutIntervalForResource = 60.0;
+        NSURLSession *dlSession = [NSURLSession sessionWithConfiguration:cfg];
+        [[dlSession downloadTaskWithURL:streamURL completionHandler:^(NSURL *tempURL, NSURLResponse *resp, NSError *err) {
+            [dlSession finishTasksAndInvalidate];
+            dispatch_async(self->_ioQueue, ^{
+                [self->_inFlightKeys removeObject:key];
+                NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+                if (err || !tempURL || (http && (http.statusCode < 200 || http.statusCode >= 300))) return;
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSDictionary *attrs = [fm attributesOfItemAtPath:tempURL.path error:nil];
+                if (!attrs || [attrs fileSize] <= 4096 || [attrs fileSize] > kBCMaxCacheBytes) return;
+                [fm removeItemAtPath:destPath error:nil];
+                [fm moveItemAtPath:tempURL.path toPath:destPath error:nil];
+                [self pruneCacheIfNeeded];
+            });
+        }] resume];
+    });
+}
+
+- (void)pruneCacheIfNeeded {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:_cacheDir error:nil];
+    if (names.count == 0) return;
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    unsigned long long total = 0;
+    for (NSString *n in names) {
+        NSString *p = [_cacheDir stringByAppendingPathComponent:n];
+        NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
+        if (!a) continue;
+        unsigned long long sz = [a fileSize];
+        NSDate *dt = a[NSFileModificationDate] ?: [NSDate distantPast];
+        total += sz;
+        [entries addObject:@{@"path": p, @"size": @(sz), @"date": dt}];
+    }
+    if (total <= kBCMaxCacheBytes) return;
+    [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"date"] compare:b[@"date"]];
+    }];
+    for (NSDictionary *e in entries) {
+        if (total <= kBCMaxCacheBytes) break;
+        [fm removeItemAtPath:e[@"path"] error:nil];
+        total -= [e[@"size"] unsignedLongLongValue];
+    }
+}
+
+- (unsigned long long)totalCacheSizeBytes {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:_cacheDir error:nil];
+    unsigned long long total = 0;
+    for (NSString *n in names) {
+        NSDictionary *a = [fm attributesOfItemAtPath:[_cacheDir stringByAppendingPathComponent:n] error:nil];
+        total += [a fileSize];
+    }
+    return total;
+}
+
+- (NSString *)formattedCacheSize {
+    unsigned long long bytes = [self totalCacheSizeBytes];
+    if (bytes == 0) return @"Empty";
+    return [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+- (void)clearCache {
+    dispatch_async(_ioQueue, ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:self->_cacheDir error:nil];
+        for (NSString *n in names) {
+            [fm removeItemAtPath:[self->_cacheDir stringByAppendingPathComponent:n] error:nil];
+        }
+    });
+}
+
+@end
+
 #pragma mark - BitChord HTTP Addon Client
 
 @interface BCClient : NSObject
@@ -160,7 +373,8 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
     self = [super init];
     if (self) {
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
-        config.timeoutIntervalForRequest = 12.0;
+        config.timeoutIntervalForRequest = 6.0;
+        config.timeoutIntervalForResource = 10.0;
         config.HTTPAdditionalHeaders = @{
             @"User-Agent": kBCUserAgent,
             @"Accept": @"application/json"
@@ -309,6 +523,18 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
             if ([d[@"url"] isKindOfClass:[NSString class]]) {
                 t.directStreamURL = d[@"url"];
             }
+            for (NSString *artKey in @[@"artwork", @"artworkUrl", @"artwork_url", @"cover", @"coverUrl", @"poster", @"image", @"thumbnail"]) {
+                if ([d[artKey] isKindOfClass:[NSString class]] && [d[artKey] length] > 0) {
+                    t.artworkURL = d[artKey];
+                    break;
+                }
+            }
+            for (NSString *fmtKey in @[@"format", @"codec", @"mimeType", @"mime_type", @"quality", @"container"]) {
+                if ([d[fmtKey] isKindOfClass:[NSString class]] && [d[fmtKey] length] > 0) {
+                    t.formatLabel = [d[fmtKey] uppercaseString];
+                    break;
+                }
+            }
             if (t.trackID.length > 0 || t.directStreamURL.length > 0) {
                 [tracks addObject:t];
             }
@@ -317,10 +543,52 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
     }];
 }
 
+static NSString *BCDetectFormatLabel(NSURL *streamURL, NSDictionary * _Nullable meta) {
+    if ([meta isKindOfClass:[NSDictionary class]]) {
+        for (NSString *key in @[@"format", @"codec", @"mimeType", @"mime_type", @"quality", @"container"]) {
+            id v = meta[key];
+            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+                NSString *low = [(NSString *)v lowercaseString];
+                if ([low containsString:@"flac"]) return @"FLAC";
+                if ([low containsString:@"alac"]) return @"ALAC";
+                if ([low containsString:@"wav"]) return @"WAV";
+                if ([low containsString:@"aiff"]) return @"AIFF";
+                if ([low containsString:@"opus"]) return @"OPUS";
+                if ([low containsString:@"ogg"] || [low containsString:@"vorbis"]) return @"OGG";
+                if ([low containsString:@"mp3"] || [low containsString:@"mpeg"]) return @"MP3";
+                if ([low containsString:@"aac"] || [low containsString:@"mp4"] || [low containsString:@"m4a"]) return @"AAC";
+                if ([low containsString:@"m3u8"] || [low containsString:@"hls"]) return @"HLS";
+                if ([(NSString *)v length] <= 10) return [(NSString *)v uppercaseString];
+            }
+        }
+    }
+    if (streamURL) {
+        NSString *ext = streamURL.pathExtension.lowercaseString;
+        NSString *full = streamURL.absoluteString.lowercaseString;
+        if ([ext isEqualToString:@"flac"] || [full containsString:@".flac"]) return @"FLAC";
+        if ([ext isEqualToString:@"alac"] || [full containsString:@".alac"]) return @"ALAC";
+        if ([ext isEqualToString:@"wav"]  || [full containsString:@".wav"])  return @"WAV";
+        if ([ext isEqualToString:@"aiff"] || [ext isEqualToString:@"aif"])   return @"AIFF";
+        if ([ext isEqualToString:@"opus"] || [full containsString:@".opus"]) return @"OPUS";
+        if ([ext isEqualToString:@"ogg"]  || [full containsString:@".ogg"])  return @"OGG";
+        if ([ext isEqualToString:@"mp3"]  || [full containsString:@".mp3"])  return @"MP3";
+        if ([ext isEqualToString:@"m4a"])  return @"M4A";
+        if ([ext isEqualToString:@"aac"]  || [full containsString:@".aac"])  return @"AAC";
+        if ([ext isEqualToString:@"m3u8"] || [full containsString:@"m3u8"])  return @"HLS";
+    }
+    return nil;
+}
+
 - (void)resolveStreamForTrack:(BCTrack *)track completion:(void (^)(NSURL * _Nullable, NSError * _Nullable))completion {
     if (track.directStreamURL.length > 0) {
         NSURL *u = [NSURL URLWithString:track.directStreamURL];
-        if (u) { completion(u, nil); return; }
+        if (u) {
+            if (track.formatLabel.length == 0) {
+                track.formatLabel = BCDetectFormatLabel(u, nil);
+            }
+            completion(u, nil);
+            return;
+        }
     }
     NSString *encodedID = [track.trackID stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
     NSString *urlString = [NSString stringWithFormat:@"%@/stream/%@", track.addon.baseURLString, encodedID ?: @""];
@@ -341,9 +609,39 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
                 }
             }
             if (!mediaURL && [json[@"streams"] isKindOfClass:[NSArray class]]) {
-                NSDictionary *first = [json[@"streams"] firstObject];
-                if ([first isKindOfClass:[NSDictionary class]] && [first[@"url"] isKindOfClass:[NSString class]]) {
-                    mediaURL = first[@"url"];
+                NSInteger pref = BCPreferredQuality();
+                NSDictionary *bestDict = nil;
+                NSInteger bestScore = NSIntegerMin;
+                for (id candidate in json[@"streams"]) {
+                    if (![candidate isKindOfClass:[NSDictionary class]]) continue;
+                    NSDictionary *cd = (NSDictionary *)candidate;
+                    NSString *cu = [cd[@"url"] isKindOfClass:[NSString class]] ? cd[@"url"] : nil;
+                    if (cu.length == 0) continue;
+                    NSString *fmt = BCDetectFormatLabel([NSURL URLWithString:cu], cd) ?: @"";
+                    BOOL isLossless = ([fmt isEqualToString:@"FLAC"] || [fmt isEqualToString:@"ALAC"] ||
+                                       [fmt isEqualToString:@"WAV"] || [fmt isEqualToString:@"AIFF"]);
+                    NSInteger bitrate = [cd[@"bitrate"] respondsToSelector:@selector(integerValue)] ? [cd[@"bitrate"] integerValue] : 0;
+                    NSInteger score = 0;
+                    if (pref == 0) { // Lossless
+                        score = (isLossless ? 1000 : 0) + bitrate;
+                    } else if (pref == 1) { // High (256-320 kbps lossy preferred)
+                        score = (!isLossless ? 500 : 100);
+                        if (bitrate >= 192 && bitrate <= 384) score += 400;
+                        else if (bitrate > 0 && bitrate < 192) score += 100;
+                    } else { // Data Saver (lowest non-zero bitrate / opus / aac)
+                        score = (!isLossless ? 500 : 0);
+                        if ([fmt isEqualToString:@"OPUS"] || [fmt isEqualToString:@"AAC"]) score += 200;
+                        score += (bitrate > 0 ? (1000 - MIN(bitrate, 1000)) : 50);
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestDict = cd;
+                    }
+                }
+                if (bestDict && [bestDict[@"url"] isKindOfClass:[NSString class]]) {
+                    mediaURL = bestDict[@"url"];
+                    NSString *pickedFmt = BCDetectFormatLabel([NSURL URLWithString:mediaURL], bestDict);
+                    if (pickedFmt.length > 0) track.formatLabel = pickedFmt;
                 }
             }
         }
@@ -354,7 +652,19 @@ static void BCSetAutoResolveEnabled(BOOL enabled) {
         if ([mediaURL hasPrefix:@"/"]) {
             mediaURL = [track.addon.baseURLString stringByAppendingString:mediaURL];
         }
-        completion([NSURL URLWithString:mediaURL], nil);
+        NSURL *resolved = [NSURL URLWithString:mediaURL];
+        NSDictionary *meta = [json isKindOfClass:[NSDictionary class]] ? (NSDictionary *)json : nil;
+        if (meta && [meta[@"streams"] isKindOfClass:[NSArray class]]) {
+            NSDictionary *first = [meta[@"streams"] firstObject];
+            if ([first isKindOfClass:[NSDictionary class]]) meta = first;
+        }
+        NSString *detected = BCDetectFormatLabel(resolved, meta);
+        if (detected.length > 0) {
+            track.formatLabel = detected;
+        } else if (track.formatLabel.length == 0) {
+            track.formatLabel = BCDetectFormatLabel(resolved, nil);
+        }
+        completion(resolved, nil);
     }];
 }
 
@@ -374,15 +684,28 @@ static IMP gBCOrigShowChanged = NULL;
 @property (nonatomic, strong, readonly, nullable) BCTrack *activeTrack;
 @property (nonatomic, assign, readonly) BOOL isAddonActive;
 @property (nonatomic, assign, readonly) BOOL isPaused;
+@property (nonatomic, strong, readonly, nullable) NSURL *lastStreamURL;
+@property (nonatomic, assign, readonly) BOOL lastPlayedFromCache;
+@property (nonatomic, copy, nullable) NSString *lastFallbackReason;
 + (instancetype)shared;
 - (void)playTrack:(BCTrack *)track streamURL:(NSURL *)streamURL;
 - (void)togglePlayPause;
 - (void)setPaused:(BOOL)paused;
 - (void)stop;
 - (void)syncMiniPlayerUI;
+- (void)updateSystemNowPlayingInfo;
 @end
 
-@implementation BCPlaybackEngine
+@implementation BCPlaybackEngine {
+    UIImage *_cachedArtwork;
+    NSString *_cachedArtworkURL;
+    id _timeObserver;
+    BOOL _remoteCommandsInstalled;
+    id _failObserver;
+    id _endObserver;
+    BOOL _sessionObserversInstalled;
+    BOOL _spotifyNativePaused;
+}
 
 + (instancetype)shared {
     static BCPlaybackEngine *instance;
@@ -393,21 +716,235 @@ static IMP gBCOrigShowChanged = NULL;
     return instance;
 }
 
+- (void)installRemoteCommandsIfNeeded {
+    if (_remoteCommandsInstalled) return;
+    _remoteCommandsInstalled = YES;
+    MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+
+    __weak typeof(self) weakSelf = self;
+    [cc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive) return MPRemoteCommandHandlerStatusCommandFailed;
+        [s setPaused:NO];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive) return MPRemoteCommandHandlerStatusCommandFailed;
+        [s setPaused:YES];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive) return MPRemoteCommandHandlerStatusCommandFailed;
+        [s togglePlayPause];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive || !s.player) return MPRemoteCommandHandlerStatusCommandFailed;
+        MPChangePlaybackPositionCommandEvent *posEvent = (MPChangePlaybackPositionCommandEvent *)event;
+        CMTime target = CMTimeMakeWithSeconds(posEvent.positionTime, 600);
+        [s.player seekToTime:target completionHandler:^(BOOL finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [s updateSystemNowPlayingInfo];
+            });
+        }];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) s = weakSelf;
+        id mini = gBCActiveMiniPlayer;
+        if (!s || !mini || !gBCOrigRunCommand) return MPRemoteCommandHandlerStatusCommandFailed;
+        [s stop];
+        ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+            mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 1, ^{});
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) s = weakSelf;
+        id mini = gBCActiveMiniPlayer;
+        if (!s || !mini || !gBCOrigRunCommand) return MPRemoteCommandHandlerStatusCommandFailed;
+        [s stop];
+        ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+            mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, -1, ^{});
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+}
+
+- (void)setRemoteCommandsEnabled:(BOOL)enabled {
+    MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+    cc.playCommand.enabled = enabled;
+    cc.pauseCommand.enabled = enabled;
+    cc.togglePlayPauseCommand.enabled = enabled;
+    cc.changePlaybackPositionCommand.enabled = enabled;
+    cc.nextTrackCommand.enabled = enabled;
+    cc.previousTrackCommand.enabled = enabled;
+}
+
+- (void)fetchArtworkIfNeededForTrack:(BCTrack *)track {
+    NSString *artURLString = track.artworkURL;
+    if (artURLString.length == 0) {
+        _cachedArtwork = nil;
+        _cachedArtworkURL = nil;
+        return;
+    }
+    if ([_cachedArtworkURL isEqualToString:artURLString] && _cachedArtwork) {
+        return;
+    }
+    _cachedArtwork = nil;
+    _cachedArtworkURL = artURLString;
+    NSURL *url = [NSURL URLWithString:artURLString];
+    if (!url) return;
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 6.0;
+    NSURLSession *artSession = [NSURLSession sessionWithConfiguration:cfg];
+    __weak typeof(self) weakSelf = self;
+    [[artSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        [artSession finishTasksAndInvalidate];
+        if (err || !data) return;
+        UIImage *img = [UIImage imageWithData:data];
+        if (!img) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || !s.isAddonActive || ![s->_cachedArtworkURL isEqualToString:artURLString]) return;
+            s->_cachedArtwork = img;
+            [s updateSystemNowPlayingInfo];
+        });
+    }] resume];
+}
+
+- (void)installAudioSessionObserversIfNeeded {
+    if (_sessionObserversInstalled) return;
+    _sessionObserversInstalled = YES;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    __weak typeof(self) weakSelf = self;
+
+    [nc addObserverForName:AVAudioSessionInterruptionNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive) return;
+        NSUInteger type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+        if (type == AVAudioSessionInterruptionTypeBegan) {
+            [s setPaused:YES];
+        } else if (type == AVAudioSessionInterruptionTypeEnded) {
+            NSUInteger opts = [note.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+            if (opts & AVAudioSessionInterruptionOptionShouldResume) {
+                [s setPaused:NO];
+            }
+        }
+    }];
+
+    [nc addObserverForName:AVAudioSessionRouteChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.isAddonActive || s.isPaused) return;
+        NSUInteger reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+            // Headphones/Bluetooth disconnected: pause cleanly and sync mini-player + Lock Screen.
+            [s setPaused:YES];
+        }
+    }];
+}
+
+- (void)advanceToNextTrackFromEnd {
+    id mini = gBCActiveMiniPlayer;
+    [self stop];
+    if (mini && gBCOrigRunCommand) {
+        ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+            mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 1, ^{});
+    }
+}
+
+- (void)installTimeAndFailureObserversForItem:(AVPlayerItem *)item {
+    if (_timeObserver && _player) {
+        [_player removeTimeObserver:_timeObserver];
+        _timeObserver = nil;
+    }
+    if (_failObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_failObserver];
+        _failObserver = nil;
+    }
+    if (_endObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+        _endObserver = nil;
+    }
+    __weak typeof(self) weakSelf = self;
+    _timeObserver = [_player addPeriodicTimeObserverForInterval:CMTimeMakeWithSeconds(2.0, 1)
+                                                          queue:dispatch_get_main_queue()
+                                                     usingBlock:^(CMTime time) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && s.isAddonActive) {
+            [s updateSystemNowPlayingInfo];
+        }
+    }];
+    _failObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification
+                    object:item
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && s.isAddonActive) {
+            // Stream failed mid-start: cleanly fall back instead of hanging.
+            [s stop];
+        }
+    }];
+    _endObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                    object:item
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && s.isAddonActive) {
+            [s advanceToNextTrackFromEnd];
+        }
+    }];
+}
+
+- (void)pauseSpotifyNativeIfNeeded {
+    id mini = gBCActiveMiniPlayer;
+    if (!mini || !gBCOrigRunCommand || _spotifyNativePaused) return;
+    // Call original SGRMiniPlayer toggle directly (bypassing our hook) to pause Spotify's underlying audio.
+    ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+        mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
+    _spotifyNativePaused = YES;
+}
+
 - (void)playTrack:(BCTrack *)track streamURL:(NSURL *)streamURL {
     if (!track || !streamURL) return;
+
+    [self pauseSpotifyNativeIfNeeded];
 
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
     [[AVAudioSession sharedInstance] setActive:YES error:nil];
 
+    NSURL *cachedURL = [[BCCacheManager shared] cachedFileURLForStreamURL:streamURL];
+    NSURL *playbackURL = cachedURL ?: streamURL;
+    _lastStreamURL = streamURL;
+    _lastPlayedFromCache = (cachedURL != nil);
+    if (!cachedURL) {
+        [[BCCacheManager shared] cacheStreamURLInBackground:streamURL];
+    }
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playbackURL];
     if (!_player) {
-        _player = [AVPlayer playerWithURL:streamURL];
+        _player = [AVPlayer playerWithPlayerItem:item];
     } else {
-        [_player replaceCurrentItemWithPlayerItem:[AVPlayerItem playerItemWithURL:streamURL]];
+        [_player replaceCurrentItemWithPlayerItem:item];
     }
 
     _activeTrack = track;
     _isAddonActive = YES;
     _isPaused = NO;
+    [self installAudioSessionObserversIfNeeded];
+    [self installRemoteCommandsIfNeeded];
+    [self setRemoteCommandsEnabled:YES];
+    [self installTimeAndFailureObserversForItem:item];
+    [self fetchArtworkIfNeededForTrack:track];
     [_player play];
 
     [self updateSystemNowPlayingInfo];
@@ -430,32 +967,149 @@ static IMP gBCOrigShowChanged = NULL;
     [self syncMiniPlayerUI];
 }
 
+static const NSInteger kBCMiniBadgeTag = 0x42434247; // 'BCBG'
+
+static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, NSString *formatLabel) {
+    if (![miniObj isKindOfClass:[UIView class]]) return;
+    UIView *miniView = (UIView *)miniObj;
+    UILabel *badge = (UILabel *)[miniView viewWithTag:kBCMiniBadgeTag];
+    if (!show) {
+        badge.hidden = YES;
+        return;
+    }
+    if (!badge) {
+        badge = [[UILabel alloc] init];
+        badge.tag = kBCMiniBadgeTag;
+        badge.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightSemibold];
+        badge.textColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:1.0];
+        badge.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.82];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.layer.cornerRadius = 7.0;
+        badge.layer.masksToBounds = YES;
+        badge.layer.borderColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:0.55].CGColor;
+        badge.layer.borderWidth = 0.75;
+        badge.userInteractionEnabled = NO;
+        badge.translatesAutoresizingMaskIntoConstraints = NO;
+        [miniView addSubview:badge];
+        [NSLayoutConstraint activateConstraints:@[
+            [badge.topAnchor constraintEqualToAnchor:miniView.topAnchor constant:4.0],
+            [badge.trailingAnchor constraintEqualToAnchor:miniView.trailingAnchor constant:-10.0],
+            [badge.heightAnchor constraintEqualToConstant:14.0]
+        ]];
+    }
+    NSString *shortName = addonName.length > 10 ? [NSString stringWithFormat:@"%@…", [addonName substringToIndex:10]] : (addonName ?: @"");
+    NSString *label = @"  BC  ";
+    if (shortName.length > 0 && formatLabel.length > 0) {
+        label = [NSString stringWithFormat:@"  BC · %@ · %@  ", shortName, formatLabel];
+    } else if (shortName.length > 0) {
+        label = [NSString stringWithFormat:@"  BC · %@  ", shortName];
+    } else if (formatLabel.length > 0) {
+        label = [NSString stringWithFormat:@"  BC · %@  ", formatLabel];
+    }
+    badge.text = label;
+    badge.hidden = NO;
+    [miniView bringSubviewToFront:badge];
+}
+
 - (void)stop {
+    if (_timeObserver && _player) {
+        [_player removeTimeObserver:_timeObserver];
+        _timeObserver = nil;
+    }
+    if (_failObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_failObserver];
+        _failObserver = nil;
+    }
+    if (_endObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+        _endObserver = nil;
+    }
     [_player pause];
     [_player replaceCurrentItemWithPlayerItem:nil];
     _activeTrack = nil;
+    _cachedArtwork = nil;
+    _cachedArtworkURL = nil;
     _isAddonActive = NO;
     _isPaused = YES;
+    _spotifyNativePaused = NO;
+    if (_remoteCommandsInstalled) {
+        [self setRemoteCommandsEnabled:NO];
+    }
+    BCUpdateMiniPlayerBadge(gBCActiveMiniPlayer, NO, nil, nil);
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
 }
 
 - (void)updateSystemNowPlayingInfo {
     if (!_activeTrack) return;
+    BOOL showBadge = BCIsShowSourceBadgeEnabled();
+    NSString *addonName = _activeTrack.addon.name.length > 0 ? _activeTrack.addon.name : @"BitChord";
+
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     info[MPMediaItemPropertyTitle] = _activeTrack.title ?: @"Unknown";
-    if (_activeTrack.artist.length > 0) info[MPMediaItemPropertyArtist] = _activeTrack.artist;
-    if (_activeTrack.album.length > 0) info[MPMediaItemPropertyAlbumTitle] = _activeTrack.album;
+    if (_activeTrack.artist.length > 0) {
+        info[MPMediaItemPropertyArtist] = _activeTrack.artist;
+    }
+
+    NSString *fmt = _activeTrack.formatLabel;
+    NSString *badgeTag = fmt.length > 0 ? [NSString stringWithFormat:@"%@ · %@", addonName, fmt] : addonName;
+    if (showBadge) {
+        if (_activeTrack.album.length > 0) {
+            info[MPMediaItemPropertyAlbumTitle] = [NSString stringWithFormat:@"%@ · %@", _activeTrack.album, badgeTag];
+        } else {
+            info[MPMediaItemPropertyAlbumTitle] = [NSString stringWithFormat:@"Via %@", badgeTag];
+        }
+    } else if (_activeTrack.album.length > 0) {
+        info[MPMediaItemPropertyAlbumTitle] = _activeTrack.album;
+    }
+
+    if (_cachedArtwork) {
+        UIImage *artImg = _cachedArtwork;
+        info[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
+            initWithBoundsSize:artImg.size
+            requestHandler:^UIImage *(CGSize size) {
+                return artImg;
+            }];
+    }
+
+    AVPlayerItem *item = _player.currentItem;
+    if (item) {
+        CMTime dur = item.duration;
+        if (CMTIME_IS_NUMERIC(dur)) {
+            double durSec = CMTimeGetSeconds(dur);
+            if (durSec > 0 && isfinite(durSec)) {
+                info[MPMediaItemPropertyPlaybackDuration] = @(durSec);
+            }
+        }
+        CMTime cur = item.currentTime;
+        if (CMTIME_IS_NUMERIC(cur)) {
+            double curSec = CMTimeGetSeconds(cur);
+            if (curSec >= 0 && isfinite(curSec)) {
+                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(curSec);
+            }
+        }
+    }
+
+    info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @1.0;
     info[MPNowPlayingInfoPropertyPlaybackRate] = _isPaused ? @0.0 : @1.0;
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
 }
 
 - (void)syncMiniPlayerUI {
     id mini = gBCActiveMiniPlayer;
-    if (!mini || !_isAddonActive) return;
+    if (!mini) return;
+
+    if (!_isAddonActive) {
+        BCUpdateMiniPlayerBadge(mini, NO, nil, nil);
+        return;
+    }
 
     // Update play/pause state using spotifyglass's original SGRMiniPlayer -showPaused:
     if (gBCOrigShowPaused) {
         ((void (*)(id, SEL, BOOL))gBCOrigShowPaused)(mini, NSSelectorFromString(@"showPaused:"), _isPaused);
     }
+
+    // Toggleable compact in-player source badge (does not intercept touches)
+    BCUpdateMiniPlayerBadge(mini, BCIsShowSourceBadgeEnabled(), _activeTrack.addon.name, _activeTrack.formatLabel);
 
     // Update track title in the in-app mini-player if SGNowPlayingTrack is available
     Class trackCls = NSClassFromString(@"SGNowPlayingTrack");
@@ -467,7 +1121,7 @@ static IMP gBCOrigShowChanged = NULL;
             NSString *uri = [NSString stringWithFormat:@"bitchord:%@", _activeTrack.trackID ?: @""];
             NSArray *artists = _activeTrack.artist.length > 0 ? @[_activeTrack.artist] : @[];
             id (*msgInit)(id, SEL, id, id, id, id, id, id, id, BOOL) = (id (*)(id, SEL, id, id, id, id, id, id, id, BOOL))objc_msgSend;
-            id sgTrack = msgInit(allocated, initSel, uri, _activeTrack.trackID ?: @"", _activeTrack.title ?: @"", artists, _activeTrack.album ?: @"", @"", @"", NO);
+            id sgTrack = msgInit(allocated, initSel, uri, _activeTrack.trackID ?: @"", _activeTrack.title ?: @"", artists, _activeTrack.album ?: @"", @"", _activeTrack.artworkURL ?: @"", NO);
             if (sgTrack) {
                 ((void (*)(id, SEL, id))objc_msgSend)(mini, showTitleSel, sgTrack);
             }
@@ -476,33 +1130,6 @@ static IMP gBCOrigShowChanged = NULL;
 }
 
 @end
-
-#pragma mark - Window Helpers
-
-static UIWindow *BCActiveWindow(void) {
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive &&
-            [scene isKindOfClass:[UIWindowScene class]]) {
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow) return w;
-            }
-            return ws.windows.firstObject;
-        }
-    }
-    return nil;
-}
-
-static UIViewController *BCTopViewController(void) {
-    UIWindow *win = BCActiveWindow();
-    UIViewController *top = win.rootViewController;
-    while (top.presentedViewController) {
-        top = top.presentedViewController;
-    }
-    return top;
-}
-
-static void BCUpdatePillIndicator(void);
 
 #pragma mark - SGRMiniPlayer Hooks (Verified Signatures)
 
@@ -568,8 +1195,15 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
     if (!BCIsAutoResolveEnabled() || idx >= manifestURLs.count) return;
     if (![gBCLastResolvedKey isEqualToString:trackKey]) return;
 
-    [[BCClient shared] fetchManifest:manifestURLs[idx] completion:^(BCAddon *addon, NSError *err) {
+    NSString *urlStr = manifestURLs[idx];
+    if (!BCIsAddonEnabled(urlStr)) {
+        BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+        return;
+    }
+
+    [[BCClient shared] fetchManifest:urlStr completion:^(BCAddon *addon, NSError *err) {
         if (!addon || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) {
+            if (err) [BCPlaybackEngine shared].lastFallbackReason = [NSString stringWithFormat:@"Manifest %@: %@", [NSURL URLWithString:urlStr].host ?: urlStr, err.localizedDescription];
             BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
             return;
         }
@@ -577,11 +1211,25 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
             if (!BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
             BCTrack *match = tracks.firstObject;
             if (!match) {
+                [BCPlaybackEngine shared].lastFallbackReason = searchErr
+                    ? [NSString stringWithFormat:@"Search %@: %@", addon.name, searchErr.localizedDescription]
+                    : [NSString stringWithFormat:@"No match on %@", addon.name];
                 BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
                 return;
             }
             [[BCClient shared] resolveStreamForTrack:match completion:^(NSURL *streamURL, NSError *streamErr) {
-                if (!streamURL || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
+                if (!BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) return;
+                if (!streamURL || streamErr) {
+                    [BCPlaybackEngine shared].lastFallbackReason = streamErr
+                        ? [NSString stringWithFormat:@"Stream %@: %@", addon.name, streamErr.localizedDescription]
+                        : [NSString stringWithFormat:@"Empty stream URL from %@", addon.name];
+                    // Timeout, 401/403, or dead stream: fall back to the next addon (or Spotify if none remain).
+                    BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, query);
+                    return;
+                }
+                if (idx == 0) {
+                    [BCPlaybackEngine shared].lastFallbackReason = nil;
+                }
                 // Play directly in the background AVPlayer wired to SGRMiniPlayer (no pop-up sheet).
                 [[BCPlaybackEngine shared] playTrack:match streamURL:streamURL];
             }];
@@ -709,8 +1357,10 @@ static void BCInstallHooks(void) {
 @end
 
 @implementation BCAddonsViewController {
-    NSMutableArray<BCAddon *> *_addons;
-    NSMutableArray<BCTrack *> *_results;
+    NSMutableArray<NSString *> *_manifestURLs;
+    NSMutableDictionary<NSString *, BCAddon *> *_addonsByURL;
+    NSMutableDictionary<NSString *, NSDictionary *> *_healthByURL; // @{@"status": @"ok"|"auth"|"err", @"ms": @123, @"code": @401}
+    NSArray<BCTrack *> *_results;
     UISearchBar *_searchBar;
     BOOL _showingSearch;
 }
@@ -718,13 +1368,18 @@ static void BCInstallHooks(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"BitChord Addons";
-    _addons = [NSMutableArray array];
-    _results = [NSMutableArray array];
+    _manifestURLs = [NSMutableArray array];
+    _addonsByURL = [NSMutableDictionary dictionary];
+    _healthByURL = [NSMutableDictionary dictionary];
+    _results = @[];
 
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(closeTapped)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+    if (!self.navigationController || self.navigationController.viewControllers.firstObject == self) {
+        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(closeTapped)];
+    }
+    UIBarButtonItem *addBtn = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addAddonTapped)];
+    self.navigationItem.rightBarButtonItems = @[addBtn, self.editButtonItem];
 
     _searchBar = [[UISearchBar alloc] init];
     _searchBar.placeholder = @"Search configured addons...";
@@ -732,6 +1387,10 @@ static void BCInstallHooks(void) {
     _searchBar.showsCancelButton = YES;
     self.tableView.tableHeaderView = _searchBar;
     [_searchBar sizeToFit];
+
+    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+    [rc addTarget:self action:@selector(reloadSavedAddons) forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = rc;
 
     [self reloadSavedAddons];
 }
@@ -745,21 +1404,50 @@ static void BCInstallHooks(void) {
     if (!sender.isOn) {
         gBCLastResolvedKey = nil;
     }
-    BCUpdatePillIndicator();
+}
+
+- (void)sourceBadgeToggled:(UISwitch *)sender {
+    BCSetShowSourceBadgeEnabled(sender.isOn);
+    [[BCPlaybackEngine shared] updateSystemNowPlayingInfo];
+    [[BCPlaybackEngine shared] syncMiniPlayerUI];
+}
+
+- (void)qualityChanged:(UISegmentedControl *)sender {
+    BCSetPreferredQuality(sender.selectedSegmentIndex);
 }
 
 - (void)reloadSavedAddons {
-    [_addons removeAllObjects];
-    NSArray<NSString *> *urls = [[BCAddonStore shared] savedManifestURLs];
-    for (NSString *u in urls) {
+    [_manifestURLs setArray:[[BCAddonStore shared] savedManifestURLs]];
+    [_healthByURL removeAllObjects];
+    [self.tableView reloadData];
+
+    NSArray<NSString *> *urlsCopy = [_manifestURLs copy];
+    if (urlsCopy.count == 0) {
+        [self.refreshControl endRefreshing];
+        return;
+    }
+    __block NSInteger remaining = (NSInteger)urlsCopy.count;
+    for (NSString *u in urlsCopy) {
+        CFTimeInterval start = CFAbsoluteTimeGetCurrent();
         [[BCClient shared] fetchManifest:u completion:^(BCAddon *addon, NSError *error) {
+            NSInteger ms = (NSInteger)llround((CFAbsoluteTimeGetCurrent() - start) * 1000.0);
             if (addon) {
-                [_addons addObject:addon];
-                if (!_showingSearch) [self.tableView reloadData];
+                self->_addonsByURL[u] = addon;
+                self->_healthByURL[u] = @{@"status": @"ok", @"ms": @(ms)};
+            } else if (error && (error.code == 401 || error.code == 403)) {
+                self->_healthByURL[u] = @{@"status": @"auth", @"code": @(error.code), @"ms": @(ms)};
+            } else {
+                self->_healthByURL[u] = @{@"status": @"err", @"code": @(error ? error.code : 0), @"ms": @(ms)};
+            }
+            remaining--;
+            if (remaining <= 0) {
+                [self.refreshControl endRefreshing];
+            }
+            if (!self->_showingSearch) {
+                [self.tableView reloadData];
             }
         }];
     }
-    [self.tableView reloadData];
 }
 
 - (void)addAddonTapped {
@@ -781,43 +1469,47 @@ static void BCInstallHooks(void) {
                 return;
             }
             [[BCAddonStore shared] addManifestURL:addon.manifestURLString];
-            [_addons addObject:addon];
-            [self.tableView reloadData];
+            [self reloadSavedAddons];
         }];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)showError:(NSString *)message {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"BitChord Addon"
-                                                               message:message
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
+- (void)showError:(NSString *)msg {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"BitChord Addon"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark UISearchBarDelegate
 
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     [searchBar resignFirstResponder];
-    NSString *q = searchBar.text ?: @"";
-    if (q.length == 0) return;
-    _showingSearch = YES;
-    [_results removeAllObjects];
-    [self.tableView reloadData];
-
-    if (_addons.count == 0) {
-        [self showError:@"Add at least one BitChord addon first."];
+    NSString *query = [searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (query.length == 0) return;
+    if (_manifestURLs.count == 0) {
+        [self showError:@"Add a BitChord addon first using the + button."];
         return;
     }
 
-    for (BCAddon *addon in _addons) {
-        [[BCClient shared] searchAddon:addon query:q completion:^(NSArray<BCTrack *> *tracks, NSError *error) {
+    _showingSearch = YES;
+    NSMutableArray<BCTrack *> *allResults = [NSMutableArray array];
+    _results = @[];
+    [self.tableView reloadData];
+
+    for (NSString *u in _manifestURLs) {
+        if (!BCIsAddonEnabled(u)) continue;
+        BCAddon *addon = _addonsByURL[u];
+        if (!addon) continue;
+        [[BCClient shared] searchAddon:addon query:query completion:^(NSArray<BCTrack *> *tracks, NSError *error) {
             if (error) {
                 [self showError:[NSString stringWithFormat:@"%@: %@", addon.name, error.localizedDescription]];
                 return;
             }
-            [_results addObjectsFromArray:tracks];
+            [allResults addObjectsFromArray:tracks];
+            self->_results = [allResults copy];
             [self.tableView reloadData];
         }];
     }
@@ -838,20 +1530,31 @@ static void BCInstallHooks(void) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (_showingSearch) return _results.count;
-    if (section == 0) return [BCPlaybackEngine shared].isAddonActive ? 2 : 1;
-    return _addons.count;
+    // Section 0: 0=Auto-resolve, 1=Source badge, 2=Preferred Quality, 3=Clear Cache, (4=Stream Info, 5=Stop Addon Playback)
+    if (section == 0) return [BCPlaybackEngine shared].isAddonActive ? 6 : 4;
+    return _manifestURLs.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (_showingSearch) return @"Search Results";
-    return section == 0 ? @"In-App Playback" : @"Configured Addons";
+    return section == 0 ? @"In-App Playback" : @"Configured Addons (Top = First)";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (!_showingSearch && section == 0) {
-        return @"When off, zero addon requests are made. When on, track changes from SGNowPlayingStore play directly through the background player wired to SGRMiniPlayer.";
+        return @"When off, zero addon requests are made. Show source badge displays the active addon and format on the mini-player and Lock Screen.";
+    }
+    if (!_showingSearch && section == 1) {
+        return @"Tap an addon to enable/disable it. Pull down to refresh health dots. Tap Edit to reorder priority.";
     }
     return nil;
+}
+
+- (UIView *)healthDotWithColor:(UIColor *)color {
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+    dot.backgroundColor = color;
+    dot.layer.cornerRadius = 5.0;
+    return dot;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -865,10 +1568,46 @@ static void BCInstallHooks(void) {
             [toggle addTarget:self action:@selector(autoResolveToggled:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             return cell;
-        } else {
+        } else if (indexPath.row == 1) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"Show source badge";
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = BCIsShowSourceBadgeEnabled();
+            [toggle addTarget:self action:@selector(sourceBadgeToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            return cell;
+        } else if (indexPath.row == 2) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"Quality";
+            UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Lossless", @"High", @"Data"]];
+            seg.selectedSegmentIndex = BCPreferredQuality();
+            [seg addTarget:self action:@selector(qualityChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = seg;
+            return cell;
+        } else if (indexPath.row == 3) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+            cell.textLabel.text = @"Clear Audio Cache";
+            cell.detailTextLabel.text = [[BCCacheManager shared] formattedCacheSize];
+            return cell;
+        } else if (indexPath.row == 4) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+            BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+            cell.textLabel.text = @"Stream Info";
+            cell.detailTextLabel.text = engine.lastPlayedFromCache ? @"Disk Cache" : @"Live Stream";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        } else {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+            BCTrack *active = [BCPlaybackEngine shared].activeTrack;
             cell.textLabel.text = @"Stop Addon Playback";
             cell.textLabel.textColor = [UIColor systemRedColor];
+            if (active.title.length > 0) {
+                NSString *srcName = active.addon.name.length > 0 ? active.addon.name : @"BitChord";
+                NSString *fmt = active.formatLabel.length > 0 ? [NSString stringWithFormat:@" · %@", active.formatLabel] : @"";
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"Playing %@ · %@%@", active.title, srcName, fmt];
+            }
             return cell;
         }
     }
@@ -882,11 +1621,35 @@ static void BCInstallHooks(void) {
         BCTrack *t = _results[indexPath.row];
         cell.textLabel.text = t.title;
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ — %@", t.artist, t.addon.name];
+        cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
-        BCAddon *a = _addons[indexPath.row];
-        cell.textLabel.text = a.name;
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"v%@ • %@", a.version, a.addonID];
+        NSString *u = _manifestURLs[indexPath.row];
+        BCAddon *a = _addonsByURL[u];
+        NSDictionary *h = _healthByURL[u];
+        BOOL enabled = BCIsAddonEnabled(u);
+        cell.textLabel.text = a ? a.name : ([NSURL URLWithString:u].host ?: u);
+        cell.textLabel.textColor = enabled ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+        if (!enabled) {
+            cell.detailTextLabel.text = @"Disabled (tap to enable)";
+            cell.accessoryView = [self healthDotWithColor:[UIColor systemGrayColor]];
+        } else if (h) {
+            NSString *status = h[@"status"];
+            NSInteger ms = [h[@"ms"] integerValue];
+            if ([status isEqualToString:@"ok"]) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"v%@ • %ld ms", a.version ?: @"?", (long)ms];
+                cell.accessoryView = [self healthDotWithColor:[UIColor systemGreenColor]];
+            } else if ([status isEqualToString:@"auth"]) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"HTTP %@ • Set Auth v1 Off/Log-only", h[@"code"]];
+                cell.accessoryView = [self healthDotWithColor:[UIColor systemOrangeColor]];
+            } else {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"Offline / Error (%ld ms)", (long)ms];
+                cell.accessoryView = [self healthDotWithColor:[UIColor systemRedColor]];
+            }
+        } else {
+            cell.detailTextLabel.text = @"Checking…";
+            cell.accessoryView = [self healthDotWithColor:[UIColor systemGrayColor]];
+        }
         cell.accessoryType = UITableViewCellAccessoryNone;
     }
     return cell;
@@ -894,9 +1657,38 @@ static void BCInstallHooks(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 1) {
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 3) {
+        [[BCCacheManager shared] clearCache];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        });
+        return;
+    }
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 4) {
+        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+        BCTrack *t = engine.activeTrack;
+        NSString *host = engine.lastStreamURL.host ?: @"(none)";
+        NSString *source = engine.lastPlayedFromCache ? @"Local Disk Cache" : @"Live Stream";
+        NSString *fmt = t.formatLabel.length > 0 ? t.formatLabel : @"Unknown";
+        NSString *fallback = engine.lastFallbackReason.length > 0 ? engine.lastFallbackReason : @"None";
+        NSString *msg = [NSString stringWithFormat:@"Track: %@\nAddon: %@\nFormat: %@\nSource: %@\nHost: %@\nLast fallback: %@",
+                         t.title ?: @"Unknown", t.addon.name ?: @"BitChord", fmt, source, host, fallback];
+        UIAlertController *info = [UIAlertController alertControllerWithTitle:@"Stream Info"
+                                                                      message:msg
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [info addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:info animated:YES completion:nil];
+        return;
+    }
+    if (!_showingSearch && indexPath.section == 0 && indexPath.row == 5) {
         [[BCPlaybackEngine shared] stop];
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationAutomatic];
+        return;
+    }
+    if (!_showingSearch && indexPath.section == 1 && !tableView.isEditing) {
+        NSString *u = _manifestURLs[indexPath.row];
+        BCSetAddonEnabled(u, !BCIsAddonEnabled(u));
+        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
         return;
     }
     if (!_showingSearch) return;
@@ -908,7 +1700,11 @@ static void BCInstallHooks(void) {
             return;
         }
         [[BCPlaybackEngine shared] playTrack:track streamURL:streamURL];
-        [self dismissViewControllerAnimated:YES completion:nil];
+        if (self.navigationController && self.navigationController.viewControllers.firstObject != self) {
+            [self.navigationController popViewControllerAnimated:YES];
+        } else {
+            [self dismissViewControllerAnimated:YES completion:nil];
+        }
     }];
 }
 
@@ -916,80 +1712,160 @@ static void BCInstallHooks(void) {
     return !_showingSearch && indexPath.section == 1;
 }
 
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
+    return !_showingSearch && indexPath.section == 1;
+}
+
+- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath toIndexPath:(NSIndexPath *)destinationIndexPath {
+    if (_showingSearch || sourceIndexPath.section != 1 || destinationIndexPath.section != 1) return;
+    NSString *moved = _manifestURLs[sourceIndexPath.row];
+    [_manifestURLs removeObjectAtIndex:sourceIndexPath.row];
+    [_manifestURLs insertObject:moved atIndex:destinationIndexPath.row];
+    [[BCAddonStore shared] saveManifestURLs:[_manifestURLs copy]];
+}
+
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!_showingSearch && indexPath.section == 1 && editingStyle == UITableViewCellEditingStyleDelete) {
-        BCAddon *addon = _addons[indexPath.row];
-        [[BCAddonStore shared] removeManifestURL:addon.manifestURLString];
-        [_addons removeObjectAtIndex:indexPath.row];
+    if (editingStyle == UITableViewCellEditingStyleDelete && !_showingSearch && indexPath.section == 1) {
+        NSString *u = _manifestURLs[indexPath.row];
+        [[BCAddonStore shared] removeManifestURL:u];
+        [_manifestURLs removeObjectAtIndex:indexPath.row];
+        [_addonsByURL removeObjectForKey:u];
+        [_healthByURL removeObjectForKey:u];
         [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
     }
 }
 
 @end
 
-#pragma mark - Floating Entry Pill & Bootstrap
+#pragma mark - Retrine Settings Integration (SGRootPage / SGModPage)
 
-static UIButton *gBCPillButton = nil;
+static IMP gBCOrigRootViewDidLoad = NULL;
 
-static void BCUpdatePillIndicator(void) {
-    if (!gBCPillButton) return;
-    UIColor *border = BCIsAutoResolveEnabled()
-        ? [UIColor colorWithRed:0.18 green:0.84 blue:0.45 alpha:0.95]
-        : [UIColor colorWithWhite:1.0 alpha:0.25];
-    gBCPillButton.layer.borderColor = border.CGColor;
-    gBCPillButton.layer.borderWidth = BCIsAutoResolveEnabled() ? 2.0 : 1.0;
-}
-
-static void BCPresentAddons(void) {
-    UIViewController *top = BCTopViewController();
-    if (!top || ([top isKindOfClass:[UINavigationController class]] &&
-        [((UINavigationController *)top).topViewController isKindOfClass:[BCAddonsViewController class]])) {
-        return;
+static void BCSetObjProp(id obj, NSString *selName, id val) {
+    SEL sel = NSSelectorFromString(selName);
+    if (obj && [obj respondsToSelector:sel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, val);
     }
-    BCAddonsViewController *vc = [[BCAddonsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    [top presentViewController:nav animated:YES completion:nil];
 }
 
-@interface BCPillHandler : NSObject
-+ (void)pillTapped;
-@end
-
-@implementation BCPillHandler
-+ (void)pillTapped {
-    BCPresentAddons();
+static void BCSetBoolProp(id obj, NSString *selName, BOOL val) {
+    SEL sel = NSSelectorFromString(selName);
+    if (obj && [obj respondsToSelector:sel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, val);
+    }
 }
-@end
 
-static void BCInstallFloatingPill(void) {
-    UIWindow *win = BCActiveWindow();
-    if (!win || gBCPillButton) return;
+static void BCInjectSettingsRow(UIViewController *rootPage) {
+    if (!rootPage) return;
 
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-    btn.frame = CGRectMake(win.bounds.size.width - 58, 120, 44, 44);
-    btn.layer.cornerRadius = 22;
-    btn.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.75];
-    [btn setTitle:@"BC" forState:UIControlStateNormal];
-    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [btn addTarget:[BCPillHandler class] action:@selector(pillTapped) forControlEvents:UIControlEventTouchUpInside];
+    Class sectionCls = NSClassFromString(@"SGModSection");
+    Class rowCls = NSClassFromString(@"SGModRow");
+    if (!sectionCls || !rowCls) return;
 
-    [win addSubview:btn];
-    gBCPillButton = btn;
-    BCUpdatePillIndicator();
+    Ivar sectionsIvar = class_getInstanceVariable([rootPage class], "_sections");
+    if (!sectionsIvar) {
+        Class modPageCls = NSClassFromString(@"SGModPage");
+        if (modPageCls) sectionsIvar = class_getInstanceVariable(modPageCls, "_sections");
+    }
+    if (!sectionsIvar) return;
+
+    id rawSections = object_getIvar(rootPage, sectionsIvar);
+    NSArray *existing = [rawSections isKindOfClass:[NSArray class]] ? (NSArray *)rawSections : @[];
+
+    // Avoid duplicating the section if viewDidLoad fires again
+    SEL titleSel = NSSelectorFromString(@"title");
+    for (id sec in existing) {
+        if ([sec respondsToSelector:titleSel]) {
+            id secTitle = ((id (*)(id, SEL))objc_msgSend)(sec, titleSel);
+            if ([secTitle isKindOfClass:[NSString class]] && [secTitle isEqualToString:@"Addons"]) {
+                return;
+            }
+        }
+    }
+
+    __weak UIViewController *weakRoot = rootPage;
+
+    id row = [[rowCls alloc] init];
+    BCSetObjProp(row, @"setTitle:", @"BitChord Addons");
+    BCSetObjProp(row, @"setSubtitle:", @"HTTP addons & auto-resolve");
+    BCSetObjProp(row, @"setSymbol:", @"puzzlepiece.extension");
+    BCSetObjProp(row, @"setKeywords:", @"bitchord addon stream flac");
+    BCSetBoolProp(row, @"setShows:", YES);
+
+    NSString *(^valueBlock)(void) = ^NSString *{
+        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+        if (engine.isAddonActive && engine.activeTrack.addon.name.length > 0) {
+            NSString *fmt = engine.activeTrack.formatLabel;
+            return fmt.length > 0 ? [NSString stringWithFormat:@"%@ · %@", engine.activeTrack.addon.name, fmt] : engine.activeTrack.addon.name;
+        }
+        return BCIsAutoResolveEnabled() ? @"On" : @"Off";
+    };
+    BCSetObjProp(row, @"setValue:", valueBlock);
+
+    void (^actionBlock)(void) = ^{
+        UIViewController *strongRoot = weakRoot;
+        if (!strongRoot) return;
+        BCAddonsViewController *vc = [[BCAddonsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        if (strongRoot.navigationController) {
+            [strongRoot.navigationController pushViewController:vc animated:YES];
+        } else {
+            UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+            [strongRoot presentViewController:nav animated:YES completion:nil];
+        }
+    };
+    BCSetObjProp(row, @"setAction:", actionBlock);
+
+    id section = [[sectionCls alloc] init];
+    BCSetObjProp(section, @"setTitle:", @"Addons");
+    BCSetObjProp(section, @"setRows:", @[row]);
+    BCSetObjProp(section, @"setFooter:", @"Manage BitChord HTTP addon manifests and auto-resolve playback.");
+
+    NSMutableArray *updated = [existing mutableCopy];
+    [updated addObject:section];
+    object_setIvar(rootPage, sectionsIvar, [updated copy]);
+
+    SEL rebuildSel = NSSelectorFromString(@"rebuild");
+    if ([rootPage respondsToSelector:rebuildSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(rootPage, rebuildSel);
+    }
+}
+
+static void BCHook_rootViewDidLoad(id self, SEL _cmd) {
+    if (gBCOrigRootViewDidLoad) {
+        ((void (*)(id, SEL))gBCOrigRootViewDidLoad)(self, _cmd);
+    }
+    BCInjectSettingsRow((UIViewController *)self);
+}
+
+static void BCInstallSettingsHook(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+
+    Class rootClass = NSClassFromString(@"SGRootPage");
+    if (!rootClass) return;
+
+    Method m = class_getInstanceMethod(rootClass, @selector(viewDidLoad));
+    if (m) {
+        gBCOrigRootViewDidLoad = method_getImplementation(m);
+        method_setImplementation(m, (IMP)BCHook_rootViewDidLoad);
+        installed = YES;
+    }
 }
 
 __attribute__((constructor))
 static void BitChordAddonInit(void) {
+    void (^installAll)(NSNotification *) = ^(NSNotification *note) {
+        BCInstallHooks();
+        BCInstallSettingsHook();
+    };
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:installAll];
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
-                usingBlock:^(NSNotification *note) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        BCInstallFloatingPill();
-                        BCInstallHooks();
-                    });
-                }];
+                usingBlock:installAll];
 }
