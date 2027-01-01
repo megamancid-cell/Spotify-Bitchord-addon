@@ -228,7 +228,7 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
         NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         _cacheDir = [paths.firstObject stringByAppendingPathComponent:@"BitChordAddonCache"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
-        if (![[NSUserDefaults standardUserDefaults] boolForKey:@"bc_cache_v2_migrated"]) {
+        if (![[NSUserDefaults standardUserDefaults] boolForKey:@"bc_cache_v3_migrated"]) {
             [[NSFileManager defaultManager] removeItemAtPath:_cacheDir error:nil];
             [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
             [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"bc_cache_v2_migrated"];
@@ -1235,7 +1235,9 @@ static id BCLiveCommandsInstance(void) {
     // delete a corrupt local cache file (if used) and cleanly fall back to native Spotify.
     NSUInteger myGen = ++gBCWatchdogGen;
     NSURL *watchedPlaybackURL = playbackURL;
+    NSURL *watchedOriginalURL = streamURL;
     BOOL watchedFromCache = _lastPlayedFromCache;
+    BCTrack *watchedTrack = track;
     __weak typeof(self) weakWatchSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong typeof(weakWatchSelf) s = weakWatchSelf;
@@ -1249,6 +1251,12 @@ static id BCLiveCommandsInstance(void) {
             BCDebugStep(failed ? @"16_watchdog_failed_fb" : @"16_watchdog_stuck_fb");
             if (watchedFromCache && watchedPlaybackURL.isFileURL) {
                 [[NSFileManager defaultManager] removeItemAtURL:watchedPlaybackURL error:nil];
+                // Bad local cache file: retry the live HTTP stream once before falling back to Spotify.
+                if (watchedOriginalURL && !watchedOriginalURL.isFileURL && watchedTrack) {
+                    s.lastFallbackReason = @"Cleared corrupt cache; retrying live";
+                    [s playTrack:watchedTrack streamURL:watchedOriginalURL];
+                    return;
+                }
             }
             s.lastFallbackReason = failed ? @"Stream failed to decode" : @"Stream timed out buffering";
             [s stop];
@@ -1875,12 +1883,15 @@ static void BCHandleNowPlayingState(id state) {
     // Hard gate: zero work and zero network requests unless toggled ON.
     if (!BCIsAutoResolveEnabled() || !state) return;
 
+    // Always read Spotify's REAL native paused state (bypassing our SGNowPlaying -paused hook).
     SEL pausedSel = NSSelectorFromString(@"paused");
     BOOL stateIsPaused = NO;
     if ([state respondsToSelector:pausedSel]) {
-        BOOL (*msgPaused)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
-        stateIsPaused = msgPaused(state, pausedSel);
-        if (stateIsPaused) return;
+        if (gBCOrigNowPlayingPaused) {
+            stateIsPaused = ((BOOL (*)(id, SEL))gBCOrigNowPlayingPaused)(state, pausedSel);
+        } else {
+            stateIsPaused = ((BOOL (*)(id, SEL))objc_msgSend)(state, pausedSel);
+        }
     }
 
     SEL trackSel = NSSelectorFromString(@"track");
@@ -1918,19 +1929,28 @@ static void BCHandleNowPlayingState(id state) {
     if (title.length == 0) return;
 
     NSString *key = uri.length > 0 ? uri : [NSString stringWithFormat:@"%@|%@", title, artist ?: @""];
-    if ([gBCLastResolvedKey isEqualToString:key]) {
-        // Same track already resolved: if addon is actively playing and native Spotify started too, pause native.
+    BOOL trackChanged = ![gBCLastResolvedKey isEqualToString:key];
+
+    if (!trackChanged) {
+        // Same track: if addon is actively playing and native Spotify started too, pause native.
         BCPlaybackEngine *engine = [BCPlaybackEngine shared];
         if (engine.isAddonActive && !engine.isPaused && !stateIsPaused) {
             [engine pauseSpotifyNativeIfNeeded];
         }
         return;
     }
-    gBCLastResolvedKey = [key copy];
 
-    // Stop the previous addon track immediately on track change so it never lingers over the new song.
+    // Track CHANGED: ALWAYS stop the previous addon track immediately, even if native Spotify is paused!
+    // This prevents the previous song's Lossless pill/title/audio from lingering over the new track.
+    gBCLastResolvedKey = [key copy];
+    gBCLosslessFirstPausedForKey = NO;
     if ([BCPlaybackEngine shared].isAddonActive) {
         [[BCPlaybackEngine shared] stop];
+    }
+
+    // Only skip resolving if native Spotify is paused AND Lossless-first isn't active.
+    if (stateIsPaused && !BCIsLosslessFirstEnabled()) {
+        return;
     }
 
     BCDebugStep(@"01_autoresolve_start");
