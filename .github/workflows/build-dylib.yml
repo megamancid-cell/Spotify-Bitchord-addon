@@ -1,4 +1,4 @@
-name: Build BitChordAddon.dylib
+name: Build Companion Dylibs
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile arm64 dylib
+      - name: Compile BitChordAddon.dylib
         run: |
           SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
           echo "Using SDK: $SDK_PATH"
@@ -31,16 +31,34 @@ jobs:
             BitChordAddon.m \
             -o BitChordAddon.dylib
 
+      - name: Compile AMAudioBadge.dylib
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          clang -dynamiclib -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -install_name @rpath/AMAudioBadge.dylib \
+            AMAudioBadge.m \
+            -o AMAudioBadge.dylib
+
       - name: Verify Mach-O & ad-hoc sign
         run: |
-          file BitChordAddon.dylib
-          otool -D BitChordAddon.dylib
-          otool -L BitChordAddon.dylib
-          codesign --force --sign - BitChordAddon.dylib
+          mkdir -p out
+          for f in BitChordAddon.dylib AMAudioBadge.dylib; do
+            file "$f"
+            otool -D "$f"
+            otool -L "$f"
+            codesign --force --sign - "$f"
+            cp "$f" out/
+          done
 
-      - name: Upload BitChordAddon.dylib artifact
+      - name: Upload compiled dylibs
         uses: actions/upload-artifact@v4
         with:
-          name: BitChordAddon-dylib
-          path: BitChordAddon.dylib
+          name: Spotify-Companion-dylibs
+          path: out/*.dylib
           if-no-files-found: error
