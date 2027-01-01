@@ -242,7 +242,7 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
         NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         _cacheDir = [paths.firstObject stringByAppendingPathComponent:@"BitChordAddonCache"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
-        if (![[NSUserDefaults standardUserDefaults] boolForKey:@"bc_cache_v3_migrated"]) {
+        if (![[NSUserDefaults standardUserDefaults] boolForKey:@"bc_cache_v4_migrated"]) {
             [[NSFileManager defaultManager] removeItemAtPath:_cacheDir error:nil];
             [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
             [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"bc_cache_v2_migrated"];
@@ -306,10 +306,13 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
             [dlSession finishTasksAndInvalidate];
             NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
             BOOL moved = NO;
-            if (!err && tempURL && !(http && (http.statusCode < 200 || http.statusCode >= 300))) {
+            NSString *ctRaw = http.allHeaderFields[@"Content-Type"] ?: resp.MIMEType ?: @"";
+            NSString *ct = [ctRaw lowercaseString];
+            BOOL badMime = ([ct hasPrefix:@"text/"] || [ct containsString:@"json"] || [ct containsString:@"xml"] || [ct containsString:@"html"]);
+            if (!err && tempURL && !badMime && !(http && (http.statusCode < 200 || http.statusCode >= 300))) {
                 NSFileManager *fm = [NSFileManager defaultManager];
                 NSDictionary *attrs = [fm attributesOfItemAtPath:tempURL.path error:nil];
-                if (attrs && [attrs fileSize] > 4096 && [attrs fileSize] <= kBCMaxCacheBytes) {
+                if (attrs && [attrs fileSize] > 65536 && [attrs fileSize] <= kBCMaxCacheBytes) {
                     [fm removeItemAtPath:destPath error:nil];
                     moved = [fm moveItemAtPath:tempURL.path toPath:destPath error:nil];
                 }
@@ -773,6 +776,10 @@ static IMP gBCOrigShowPaused = NULL;
 static IMP gBCOrigRunCommand = NULL;
 static IMP gBCOrigLiveSetPaused = NULL;
 static IMP gBCOrigNowPlayingPaused = NULL;
+static IMP gBCOrigSetNowPlayingInfo = NULL;
+static BOOL gBCAllowNowPlayingWrite = NO;
+static BOOL gBCLastSpotifyExplicit = NO;
+static id gBCLastSpotifyArtwork = nil;
 static NSUInteger gBCWatchdogGen = 0;
 static IMP gBCOrigMiniDidMove = NULL;
 static IMP gBCOrigMiniStateChanged = NULL;
@@ -1429,9 +1436,7 @@ static id BCLiveCommandsInstance(void) {
     _lastStreamURL = streamURL;
     _lastPlayedFromCache = (cachedURL != nil);
     BCLogEvent([NSString stringWithFormat:@"cache=%@ url=%@", _lastPlayedFromCache ? @"HIT" : @"MISS", streamURL.host ?: @"?"]);
-    if (!cachedURL) {
-        [[BCCacheManager shared] cacheStreamURLInBackground:streamURL];
-    }
+    // Cache only AFTER AVPlayer verifies the stream decodes cleanly (inside the 6s watchdog pass).
     BCDebugStep(@"07_avplayer_item");
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playbackURL];
     if (@available(iOS 10.0, *)) {
@@ -1552,9 +1557,18 @@ static id BCLiveCommandsInstance(void) {
                     return;
                 }
             }
-            s.lastFallbackReason = failed ? @"Stream failed to decode" : @"Stream timed out buffering";
+            NSError *itemErr = cur.error;
+            if (itemErr) {
+                BCLogEvent([NSString stringWithFormat:@"averr(%ld): %@", (long)itemErr.code, itemErr.localizedDescription ?: @"?"]);
+            }
+            s.lastFallbackReason = failed ? (itemErr.localizedDescription ?: @"Stream failed to decode") : @"Stream timed out buffering";
             [s stop];
             [s resumeSpotifyNativeIfNeeded];
+            return;
+        }
+        // Stream verified decoding cleanly — safe to cache to disk now for instant replays.
+        if (!watchedFromCache && watchedOriginalURL && !watchedOriginalURL.isFileURL) {
+            [[BCCacheManager shared] cacheStreamURLInBackground:watchedOriginalURL];
         }
     });
 
@@ -1681,6 +1695,8 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
     _activeTrack = nil;
     _cachedArtwork = nil;
     _cachedArtworkURL = nil;
+    gBCLastSpotifyExplicit = NO;
+    gBCLastSpotifyArtwork = nil;
     _isAddonActive = NO;
     _isPaused = YES;
     _spotifyNativePaused = NO;
@@ -1692,7 +1708,9 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
         } @catch (NSException *ex) {}
     }
     BCUpdateMiniPlayerBadge(gBCActiveMiniPlayer, NO, nil, nil);
+    gBCAllowNowPlayingWrite = YES;
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+    gBCAllowNowPlayingWrite = NO;
 }
 
 - (void)updateSystemNowPlayingInfo {
@@ -1725,6 +1743,28 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
             requestHandler:^UIImage *(CGSize size) {
                 return artImg;
             }];
+    } else if (gBCLastSpotifyArtwork) {
+        info[MPMediaItemPropertyArtwork] = gBCLastSpotifyArtwork;
+    }
+
+    // Preserve Spotify's [E] explicit badge on the Lock Screen & Control Center.
+    BOOL isExplicit = gBCLastSpotifyExplicit;
+    if (!isExplicit) {
+        Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+        if (storeCls && [storeCls respondsToSelector:@selector(shared)]) {
+            id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
+            id now = (store && [store respondsToSelector:NSSelectorFromString(@"now")])
+                ? ((id (*)(id, SEL))objc_msgSend)(store, NSSelectorFromString(@"now")) : nil;
+            id spTrack = (now && [now respondsToSelector:NSSelectorFromString(@"track")])
+                ? ((id (*)(id, SEL))objc_msgSend)(now, NSSelectorFromString(@"track")) : nil;
+            SEL expSel = NSSelectorFromString(@"explicitMark");
+            if (spTrack && [spTrack respondsToSelector:expSel]) {
+                isExplicit = ((BOOL (*)(id, SEL))objc_msgSend)(spTrack, expSel);
+            }
+        }
+    }
+    if (isExplicit) {
+        info[MPMediaItemPropertyIsExplicit] = @YES;
     }
 
     AVPlayerItem *item = _player.currentItem;
@@ -1747,7 +1787,9 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
 
     info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @1.0;
     info[MPNowPlayingInfoPropertyPlaybackRate] = _isPaused ? @0.0 : @1.0;
+    gBCAllowNowPlayingWrite = YES;
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+    gBCAllowNowPlayingWrite = NO;
 }
 
 - (void)syncMiniPlayerUI {
@@ -2149,10 +2191,10 @@ static void BCPreresolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteg
                     return;
                 }
                 BCPreresolveEnsureMaps();
-                if (gBCPreresolvedByKey.count > 12) {
+                if (gBCPreresolvedByKey.count > 24) {
                     [gBCPreresolvedByKey removeAllObjects];
                 }
-                gBCPreresolvedByKey[trackKey] = @{@"track": match, @"url": streamURL};
+                gBCPreresolvedByKey[trackKey] = @{@"track": match, @"url": streamURL, @"ts": @([[NSDate date] timeIntervalSince1970])};
                 [gBCPreresolveInFlight removeObject:trackKey];
                 // Keep pre-resolve metadata/URL only — do not download a second 40 MB FLAC
                 // while the current track is streaming (prevents buffering and unplayed cache entries).
@@ -2241,6 +2283,11 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
                     [BCPlaybackEngine shared].lastFallbackReason = nil;
                 }
                 gBCLosslessFirstPausedForKey = NO;
+                BCPreresolveEnsureMaps();
+                if (gBCPreresolvedByKey.count > 24) {
+                    [gBCPreresolvedByKey removeAllObjects];
+                }
+                gBCPreresolvedByKey[trackKey] = @{@"track": match, @"url": streamURL, @"ts": @([[NSDate date] timeIntervalSince1970])};
                 BCDebugStep([NSString stringWithFormat:@"02_resolved:%@", match.formatLabel ?: @"audio"]);
                 // Play directly in the background AVPlayer wired to SGRMiniPlayer (no pop-up sheet).
                 [[BCPlaybackEngine shared] playTrack:match streamURL:streamURL];
@@ -2256,8 +2303,11 @@ static void BCAutoResolveTrack(NSString *trackKey, NSString *title, NSString *ar
     if (ready) {
         BCTrack *readyTrack = ready[@"track"];
         NSURL *readyURL = ready[@"url"];
-        [gBCPreresolvedByKey removeObjectForKey:trackKey];
-        if (readyTrack && readyURL) {
+        NSTimeInterval savedAt = [ready[@"ts"] doubleValue];
+        NSTimeInterval nowTS = [[NSDate date] timeIntervalSince1970];
+        if (savedAt > 0 && (nowTS - savedAt) > 600.0) {
+            [gBCPreresolvedByKey removeObjectForKey:trackKey];
+        } else if (readyTrack && readyURL) {
             gBCLosslessFirstPausedForKey = NO;
             BCDebugStep(@"02_preresolved_hit");
             [[BCPlaybackEngine shared] playTrack:readyTrack streamURL:readyURL];
@@ -2336,7 +2386,7 @@ static void BCHandleNowPlayingState(id state) {
     if (!trackChanged) {
         // Same track: if addon is actively playing and native Spotify started too, pause native.
         BCPlaybackEngine *engine = [BCPlaybackEngine shared];
-        if (engine.isAddonActive && !engine.isPaused && !stateIsPaused) {
+        if (engine.isAddonActive && !engine.isPaused && !stateIsPaused && !BCSpotifyStoreReportsPaused()) {
             [engine pauseSpotifyNativeIfNeeded];
         }
         return;
@@ -2440,6 +2490,28 @@ static void BCHook_scrubberLayoutSubviews(id self, SEL _cmd) {
     }
 }
 
+static void BCHook_setNowPlayingInfo(id self, SEL _cmd, NSDictionary<NSString *, id> *info) {
+    // Capture Spotify's native explicit flag & artwork even when blocking its stale 0:01/paused writes.
+    if ([info isKindOfClass:[NSDictionary class]]) {
+        id expVal = info[MPMediaItemPropertyIsExplicit];
+        if ([expVal respondsToSelector:@selector(boolValue)]) {
+            gBCLastSpotifyExplicit = [expVal boolValue];
+        }
+        id artVal = info[MPMediaItemPropertyArtwork];
+        if (artVal) {
+            gBCLastSpotifyArtwork = artVal;
+        }
+    }
+    // While an addon stream is active, block Spotify's native writes (0:01 / paused)
+    // so the Lock Screen and Control Center don't flicker back and forth.
+    if ([BCPlaybackEngine shared].isAddonActive && !gBCAllowNowPlayingWrite) {
+        return;
+    }
+    if (gBCOrigSetNowPlayingInfo) {
+        ((void (*)(id, SEL, id))gBCOrigSetNowPlayingInfo)(self, _cmd, info);
+    }
+}
+
 static void BCInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -2511,6 +2583,17 @@ static void BCInstallHooks(void) {
         if (mNPPaused) {
             gBCOrigNowPlayingPaused = method_getImplementation(mNPPaused);
             method_setImplementation(mNPPaused, (IMP)BCHook_nowPlayingPaused);
+        }
+    }
+
+    // 2d. Hook MPNowPlayingInfoCenter -setNowPlayingInfo: so native Spotify doesn't overwrite
+    // the Lock Screen / Control Center back to 0:01 paused while an addon stream is playing.
+    Class npCenterClass = [MPNowPlayingInfoCenter class];
+    if (npCenterClass) {
+        Method mSetInfo = class_getInstanceMethod(npCenterClass, @selector(setNowPlayingInfo:));
+        if (mSetInfo) {
+            gBCOrigSetNowPlayingInfo = method_getImplementation(mSetInfo);
+            method_setImplementation(mSetInfo, (IMP)BCHook_setNowPlayingInfo);
         }
     }
 
