@@ -276,16 +276,21 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
         NSURLSession *dlSession = [NSURLSession sessionWithConfiguration:cfg];
         [[dlSession downloadTaskWithURL:streamURL completionHandler:^(NSURL *tempURL, NSURLResponse *resp, NSError *err) {
             [dlSession finishTasksAndInvalidate];
-            dispatch_async(self->_ioQueue, ^{
-                [self->_inFlightKeys removeObject:key];
-                NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
-                if (err || !tempURL || (http && (http.statusCode < 200 || http.statusCode >= 300))) return;
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+            BOOL moved = NO;
+            if (!err && tempURL && !(http && (http.statusCode < 200 || http.statusCode >= 300))) {
                 NSFileManager *fm = [NSFileManager defaultManager];
                 NSDictionary *attrs = [fm attributesOfItemAtPath:tempURL.path error:nil];
-                if (!attrs || [attrs fileSize] <= 4096 || [attrs fileSize] > kBCMaxCacheBytes) return;
-                [fm removeItemAtPath:destPath error:nil];
-                [fm moveItemAtPath:tempURL.path toPath:destPath error:nil];
-                [self pruneCacheIfNeeded];
+                if (attrs && [attrs fileSize] > 4096 && [attrs fileSize] <= kBCMaxCacheBytes) {
+                    [fm removeItemAtPath:destPath error:nil];
+                    moved = [fm moveItemAtPath:tempURL.path toPath:destPath error:nil];
+                }
+            }
+            dispatch_async(self->_ioQueue, ^{
+                [self->_inFlightKeys removeObject:key];
+                if (moved) {
+                    [self pruneCacheIfNeeded];
+                }
             });
         }] resume];
     });
@@ -909,14 +914,24 @@ static IMP gBCOrigShowChanged = NULL;
 - (void)pauseSpotifyNativeIfNeeded {
     id mini = gBCActiveMiniPlayer;
     if (!mini || !gBCOrigRunCommand || _spotifyNativePaused) return;
-    // Call original SGRMiniPlayer toggle directly (bypassing our hook) to pause Spotify's underlying audio.
-    ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
-        mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
     _spotifyNativePaused = YES;
+    @try {
+        // Call original SGRMiniPlayer toggle directly (bypassing our hook) to pause Spotify's underlying audio.
+        ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+            mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
+    } @catch (NSException *ex) {
+        NSLog(@"[BitChordAddon] pauseSpotifyNativeIfNeeded exception: %@", ex);
+    }
 }
 
 - (void)playTrack:(BCTrack *)track streamURL:(NSURL *)streamURL {
     if (!track || !streamURL) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self playTrack:track streamURL:streamURL];
+        });
+        return;
+    }
 
     [self pauseSpotifyNativeIfNeeded];
 
@@ -1062,7 +1077,7 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
         info[MPMediaItemPropertyAlbumTitle] = _activeTrack.album;
     }
 
-    if (_cachedArtwork) {
+    if (_cachedArtwork && _cachedArtwork.size.width > 0 && _cachedArtwork.size.height > 0) {
         UIImage *artImg = _cachedArtwork;
         info[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
             initWithBoundsSize:artImg.size
@@ -1111,23 +1126,10 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
     // Toggleable compact in-player source badge (does not intercept touches)
     BCUpdateMiniPlayerBadge(mini, BCIsShowSourceBadgeEnabled(), _activeTrack.addon.name, _activeTrack.formatLabel);
 
-    // Update track title in the in-app mini-player if SGNowPlayingTrack is available
-    Class trackCls = NSClassFromString(@"SGNowPlayingTrack");
-    SEL showTitleSel = NSSelectorFromString(@"showTitleOf:");
-    if (trackCls && [mini respondsToSelector:showTitleSel]) {
-        SEL initSel = NSSelectorFromString(@"initWithURI:uid:title:artists:albumName:albumURI:imageURL:explicitMark:");
-        id allocated = [trackCls alloc];
-        if ([allocated respondsToSelector:initSel]) {
-            NSString *uri = [NSString stringWithFormat:@"bitchord:%@", _activeTrack.trackID ?: @""];
-            NSArray *artists = _activeTrack.artist.length > 0 ? @[_activeTrack.artist] : @[];
-            id (*msgInit)(id, SEL, id, id, id, id, id, id, id, BOOL) = (id (*)(id, SEL, id, id, id, id, id, id, id, BOOL))objc_msgSend;
-            NSURL *imgURL = _activeTrack.artworkURL.length > 0 ? [NSURL URLWithString:_activeTrack.artworkURL] : nil;
-            id sgTrack = msgInit(allocated, initSel, uri, _activeTrack.trackID ?: @"", _activeTrack.title ?: @"", artists, _activeTrack.album ?: @"", @"", imgURL, NO);
-            if (sgTrack) {
-                ((void (*)(id, SEL, id))objc_msgSend)(mini, showTitleSel, sgTrack);
-            }
-        }
-    }
+    // Note: Do NOT pass SGNowPlayingTrack to SGRMiniPlayer -showTitleOf:.
+    // SGRMiniPlayer's _shownTrack is SPTPlayerTrack *, so passing SGNowPlayingTrack *
+    // throws an unrecognized-selector crash ~1s into playback. Spotify's mini-player
+    // already displays the matching track title, artist, and artwork during auto-resolve.
 }
 
 @end
