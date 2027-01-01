@@ -228,6 +228,11 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
         NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         _cacheDir = [paths.firstObject stringByAppendingPathComponent:@"BitChordAddonCache"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+        if (![[NSUserDefaults standardUserDefaults] boolForKey:@"bc_cache_v2_migrated"]) {
+            [[NSFileManager defaultManager] removeItemAtPath:_cacheDir error:nil];
+            [[NSFileManager defaultManager] createDirectoryAtPath:_cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"bc_cache_v2_migrated"];
+        }
         _ioQueue = dispatch_queue_create("com.local.bitchordaddon.cache", DISPATCH_QUEUE_SERIAL);
         _inFlightKeys = [NSMutableSet set];
     }
@@ -253,7 +258,7 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
 - (nullable NSURL *)cachedFileURLForStreamURL:(NSURL *)streamURL {
     if (!streamURL || streamURL.isFileURL) return streamURL;
     NSString *ext = streamURL.pathExtension.lowercaseString;
-    if ([ext isEqualToString:@"m3u8"]) return nil;
+    if ([ext isEqualToString:@"m3u8"] || [streamURL.absoluteString.lowercaseString containsString:@"m3u8"]) return nil;
     NSString *key = [self cacheKeyForURL:streamURL];
     if (!key) return nil;
     NSString *path = [_cacheDir stringByAppendingPathComponent:key];
@@ -1093,12 +1098,12 @@ static BOOL BCSpotifyStoreReportsPaused(void) {
     BCDebugStep(@"07_avplayer_item");
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playbackURL];
     if (@available(iOS 10.0, *)) {
-        item.preferredForwardBufferDuration = 1.5;
+        item.preferredForwardBufferDuration = 3.0;
     }
     if (!_player) {
         _player = [AVPlayer playerWithPlayerItem:item];
         if (@available(iOS 10.0, *)) {
-            _player.automaticallyWaitsToMinimizeStalling = NO;
+            _player.automaticallyWaitsToMinimizeStalling = YES;
         }
     } else {
         [_player replaceCurrentItemWithPlayerItem:item];
@@ -1573,8 +1578,8 @@ static void BCPreresolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInteg
                 }
                 gBCPreresolvedByKey[trackKey] = @{@"track": match, @"url": streamURL};
                 [gBCPreresolveInFlight removeObject:trackKey];
-                // Warm the disk cache in background so skipping switches instantaneously.
-                [[BCCacheManager shared] cacheStreamURLInBackground:streamURL];
+                // Keep pre-resolve metadata/URL only — do not download a second 40 MB FLAC
+                // while the current track is streaming (prevents buffering and unplayed cache entries).
             }];
         }];
     }];
@@ -1755,6 +1760,11 @@ static void BCHandleNowPlayingState(id state) {
         return;
     }
     gBCLastResolvedKey = [key copy];
+
+    // Stop the previous addon track immediately on track change so it never lingers over the new song.
+    if ([BCPlaybackEngine shared].isAddonActive) {
+        [[BCPlaybackEngine shared] stop];
+    }
 
     BCDebugStep(@"01_autoresolve_start");
     BCAutoResolveTrack(key, title, artist ?: @"");
