@@ -304,19 +304,19 @@ static void AMApplyPillConstraints(UIView *mini, AMLosslessPillView *pill) {
         [NSLayoutConstraint deactivateConstraints:gAMPillConstraints];
     }
     NSInteger pos = AMBadgePosition();
-    if (pos == 1) { // Top Left
+    if (pos == 1) { // Left (above/beside elapsed)
         gAMPillConstraints = @[
-            [pill.topAnchor constraintEqualToAnchor:mini.topAnchor constant:4.0],
-            [pill.leadingAnchor constraintEqualToAnchor:mini.leadingAnchor constant:10.0]
+            [pill.bottomAnchor constraintEqualToAnchor:mini.bottomAnchor constant:2.0],
+            [pill.leadingAnchor constraintEqualToAnchor:mini.leadingAnchor constant:46.0]
         ];
-    } else if (pos == 2) { // Top Right
+    } else if (pos == 2) { // Right (beside remaining)
         gAMPillConstraints = @[
-            [pill.topAnchor constraintEqualToAnchor:mini.topAnchor constant:4.0],
-            [pill.trailingAnchor constraintEqualToAnchor:mini.trailingAnchor constant:-10.0]
+            [pill.bottomAnchor constraintEqualToAnchor:mini.bottomAnchor constant:2.0],
+            [pill.trailingAnchor constraintEqualToAnchor:mini.trailingAnchor constant:-46.0]
         ];
-    } else { // Bottom Center (Apple Music style)
+    } else { // Bottom Center (Apple Music style, right between elapsed & remaining timestamps)
         gAMPillConstraints = @[
-            [pill.bottomAnchor constraintEqualToAnchor:mini.bottomAnchor constant:-3.0],
+            [pill.bottomAnchor constraintEqualToAnchor:mini.bottomAnchor constant:2.0],
             [pill.centerXAnchor constraintEqualToAnchor:mini.centerXAnchor]
         ];
     }
@@ -350,8 +350,12 @@ static void AMRefreshBadge(void) {
     }
 
     [pill applyState:st style:AMBadgeStyle()];
-    pill.hidden = NO;
-    [mini bringSubviewToFront:pill];
+    if (pill.hidden) {
+        pill.hidden = NO;
+    }
+    if (mini.subviews.lastObject != pill) {
+        [mini bringSubviewToFront:pill];
+    }
 }
 
 static void AMStartPollTimerIfNeeded(void) {
@@ -361,14 +365,15 @@ static void AMStartPollTimerIfNeeded(void) {
     }];
 }
 
-#pragma mark - SGRMiniPlayer Hooks
+#pragma mark - Full-Screen Player (SGRPlayerScrubber) Hooks
 
-static IMP gAMOrigMiniDidMove = NULL;
-static IMP gAMOrigMiniStateChanged = NULL;
+static IMP gAMOrigScrubberDidMove = NULL;
+static IMP gAMOrigScrubberLayout = NULL;
+static IMP gAMOrigScrubberHitTest = NULL;
 
-static void AMHook_miniDidMoveToWindow(id self, SEL _cmd) {
-    if (gAMOrigMiniDidMove) {
-        ((void (*)(id, SEL))gAMOrigMiniDidMove)(self, _cmd);
+static void AMHook_scrubberDidMoveToWindow(id self, SEL _cmd) {
+    if (gAMOrigScrubberDidMove) {
+        ((void (*)(id, SEL))gAMOrigScrubberDidMove)(self, _cmd);
     }
     if ([self isKindOfClass:[UIView class]]) {
         gAMMiniPlayerView = (UIView *)self;
@@ -377,9 +382,9 @@ static void AMHook_miniDidMoveToWindow(id self, SEL _cmd) {
     }
 }
 
-static void AMHook_miniPlayerStateDidChange(id self, SEL _cmd, id state) {
-    if (gAMOrigMiniStateChanged) {
-        ((void (*)(id, SEL, id))gAMOrigMiniStateChanged)(self, _cmd, state);
+static void AMHook_scrubberLayoutSubviews(id self, SEL _cmd) {
+    if (gAMOrigScrubberLayout) {
+        ((void (*)(id, SEL))gAMOrigScrubberLayout)(self, _cmd);
     }
     if ([self isKindOfClass:[UIView class]]) {
         gAMMiniPlayerView = (UIView *)self;
@@ -387,21 +392,40 @@ static void AMHook_miniPlayerStateDidChange(id self, SEL _cmd, id state) {
     }
 }
 
+static UIView *AMHook_scrubberHitTest(id self, SEL _cmd, CGPoint pt, UIEvent *event) {
+    AMLosslessPillView *pill = gAMPill;
+    if (pill && !pill.hidden && pill.superview == self && [self isKindOfClass:[UIView class]]) {
+        CGPoint pPt = [pill convertPoint:pt fromView:(UIView *)self];
+        if (CGRectContainsPoint(CGRectInset(pill.bounds, -6, -6), pPt)) {
+            return pill;
+        }
+    }
+    if (gAMOrigScrubberHitTest) {
+        return ((UIView *(*)(id, SEL, CGPoint, UIEvent *))gAMOrigScrubberHitTest)(self, _cmd, pt, event);
+    }
+    return nil;
+}
+
 static void AMInstallMiniPlayerHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
-    Class miniCls = NSClassFromString(@"SGRMiniPlayer");
-    if (!miniCls) return;
+    Class scrubberCls = NSClassFromString(@"SGRPlayerScrubber");
+    if (!scrubberCls) return;
 
-    Method mMove = class_getInstanceMethod(miniCls, NSSelectorFromString(@"didMoveToWindow"));
+    Method mMove = class_getInstanceMethod(scrubberCls, NSSelectorFromString(@"didMoveToWindow"));
     if (mMove) {
-        gAMOrigMiniDidMove = method_getImplementation(mMove);
-        method_setImplementation(mMove, (IMP)AMHook_miniDidMoveToWindow);
+        gAMOrigScrubberDidMove = method_getImplementation(mMove);
+        method_setImplementation(mMove, (IMP)AMHook_scrubberDidMoveToWindow);
     }
-    Method mState = class_getInstanceMethod(miniCls, NSSelectorFromString(@"playerStateDidChange:"));
-    if (mState) {
-        gAMOrigMiniStateChanged = method_getImplementation(mState);
-        method_setImplementation(mState, (IMP)AMHook_miniPlayerStateDidChange);
+    Method mLayout = class_getInstanceMethod(scrubberCls, NSSelectorFromString(@"layoutSubviews"));
+    if (mLayout) {
+        gAMOrigScrubberLayout = method_getImplementation(mLayout);
+        method_setImplementation(mLayout, (IMP)AMHook_scrubberLayoutSubviews);
+    }
+    Method mHit = class_getInstanceMethod(scrubberCls, @selector(hitTest:withEvent:));
+    if (mHit) {
+        gAMOrigScrubberHitTest = method_getImplementation(mHit);
+        method_setImplementation(mHit, (IMP)AMHook_scrubberHitTest);
     }
     installed = YES;
 }

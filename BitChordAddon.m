@@ -678,6 +678,7 @@ static NSString *BCDetectFormatLabel(NSURL *streamURL, NSDictionary * _Nullable 
 #pragma mark - Background Playback Engine (No Modal Pop-Up)
 
 static __weak id gBCActiveMiniPlayer = nil;
+static BOOL gBCSpotifyNativeIsPaused = NO;
 static IMP gBCOrigShowPaused = NULL;
 static IMP gBCOrigRunCommand = NULL;
 static IMP gBCOrigMiniDidMove = NULL;
@@ -688,7 +689,6 @@ static void BCDebugStep(NSString *step) {
     if (!step) return;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setObject:step forKey:kBCLastDebugStepKey];
-    [ud synchronize];
     NSLog(@"[BitChordAddon] STEP: %@", step);
 }
 
@@ -711,6 +711,7 @@ static IMP gBCOrigShowChanged = NULL;
 - (void)togglePlayPause;
 - (void)setPaused:(BOOL)paused;
 - (void)stop;
+- (void)pauseSpotifyNativeIfNeeded;
 - (void)syncMiniPlayerUI;
 - (void)updateSystemNowPlayingInfo;
 @end
@@ -882,7 +883,11 @@ static IMP gBCOrigShowChanged = NULL;
 
 - (void)installTimeAndFailureObserversForItem:(AVPlayerItem *)item {
     if (_timeObserver && _player) {
-        [_player removeTimeObserver:_timeObserver];
+        @try {
+            [_player removeTimeObserver:_timeObserver];
+        } @catch (NSException *ex) {
+            NSLog(@"[BitChordAddon] removeTimeObserver exception: %@", ex);
+        }
         _timeObserver = nil;
     }
     if (_failObserver) {
@@ -925,9 +930,31 @@ static IMP gBCOrigShowChanged = NULL;
     }];
 }
 
+static BOOL BCSpotifyStoreReportsPaused(void) {
+    Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+    if (!storeCls) return gBCSpotifyNativeIsPaused;
+    SEL sharedSel = NSSelectorFromString(@"shared");
+    if (![storeCls respondsToSelector:sharedSel]) return gBCSpotifyNativeIsPaused;
+    id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, sharedSel);
+    SEL nowSel = NSSelectorFromString(@"now");
+    if (!store || ![store respondsToSelector:nowSel]) return gBCSpotifyNativeIsPaused;
+    id now = ((id (*)(id, SEL))objc_msgSend)(store, nowSel);
+    SEL pausedSel = NSSelectorFromString(@"paused");
+    if (!now || ![now respondsToSelector:pausedSel]) return gBCSpotifyNativeIsPaused;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(now, pausedSel);
+}
+
 - (void)pauseSpotifyNativeIfNeeded {
     id mini = gBCActiveMiniPlayer;
-    if (!mini || !gBCOrigRunCommand || _spotifyNativePaused) return;
+    if (!mini || !gBCOrigRunCommand) return;
+    // Always query Spotify's real native paused state from SGNowPlayingStore on every track takeover
+    // so skipping to a new track never leaves both Spotify and the addon playing together.
+    BOOL nativePaused = BCSpotifyStoreReportsPaused();
+    if (nativePaused) {
+        _spotifyNativePaused = YES;
+        BCDebugStep(@"04_pause_skipped_already_paused");
+        return;
+    }
     _spotifyNativePaused = YES;
     BCDebugStep(@"04a_pause_spotify_start");
     @try {
@@ -1020,33 +1047,45 @@ static IMP gBCOrigShowChanged = NULL;
 }
 
 static const NSInteger kBCMiniBadgeTag = 0x42434247; // 'BCBG'
+static __weak UIView *gBCActiveScrubber = nil;
+static IMP gBCOrigScrubberDidMove = NULL;
+static IMP gBCOrigScrubberLayout = NULL;
 
 static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, NSString *formatLabel) {
-    if (![miniObj isKindOfClass:[UIView class]]) return;
-    UIView *miniView = (UIView *)miniObj;
-    UILabel *badge = (UILabel *)[miniView viewWithTag:kBCMiniBadgeTag];
-    if (!show) {
-        badge.hidden = YES;
+    // Always keep any old mini-player badge hidden — badge belongs on the full-screen player.
+    if ([miniObj isKindOfClass:[UIView class]]) {
+        UIView *oldMini = [(UIView *)miniObj viewWithTag:kBCMiniBadgeTag];
+        if (oldMini) oldMini.hidden = YES;
+    }
+
+    UIView *scrubber = gBCActiveScrubber;
+    if (![scrubber isKindOfClass:[UIView class]]) return;
+
+    // Defer to AMAudioBadge's frosted Lossless pill if that companion dylib is loaded so badges never overlap.
+    BOOL hasAMBadge = (NSClassFromString(@"AMLosslessPillView") != nil);
+    UILabel *badge = (UILabel *)[scrubber viewWithTag:kBCMiniBadgeTag];
+    if (!show || hasAMBadge) {
+        if (badge) badge.hidden = YES;
         return;
     }
     if (!badge) {
         badge = [[UILabel alloc] init];
         badge.tag = kBCMiniBadgeTag;
-        badge.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightSemibold];
+        badge.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
         badge.textColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:1.0];
-        badge.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.82];
+        badge.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
         badge.textAlignment = NSTextAlignmentCenter;
-        badge.layer.cornerRadius = 7.0;
+        badge.layer.cornerRadius = 8.0;
         badge.layer.masksToBounds = YES;
-        badge.layer.borderColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:0.55].CGColor;
+        badge.layer.borderColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.50 alpha:0.5].CGColor;
         badge.layer.borderWidth = 0.75;
         badge.userInteractionEnabled = NO;
         badge.translatesAutoresizingMaskIntoConstraints = NO;
-        [miniView addSubview:badge];
+        [scrubber addSubview:badge];
         [NSLayoutConstraint activateConstraints:@[
-            [badge.topAnchor constraintEqualToAnchor:miniView.topAnchor constant:4.0],
-            [badge.trailingAnchor constraintEqualToAnchor:miniView.trailingAnchor constant:-10.0],
-            [badge.heightAnchor constraintEqualToConstant:14.0]
+            [badge.centerXAnchor constraintEqualToAnchor:scrubber.centerXAnchor],
+            [badge.bottomAnchor constraintEqualToAnchor:scrubber.bottomAnchor constant:-1.0],
+            [badge.heightAnchor constraintEqualToConstant:16.0]
         ]];
     }
     NSString *shortName = addonName.length > 10 ? [NSString stringWithFormat:@"%@…", [addonName substringToIndex:10]] : (addonName ?: @"");
@@ -1058,14 +1097,24 @@ static void BCUpdateMiniPlayerBadge(id miniObj, BOOL show, NSString *addonName, 
     } else if (formatLabel.length > 0) {
         label = [NSString stringWithFormat:@"  BC · %@  ", formatLabel];
     }
-    badge.text = label;
-    badge.hidden = NO;
-    [miniView bringSubviewToFront:badge];
+    if (![badge.text isEqualToString:label]) {
+        badge.text = label;
+    }
+    if (badge.hidden) {
+        badge.hidden = NO;
+    }
+    if (scrubber.subviews.lastObject != badge) {
+        [scrubber bringSubviewToFront:badge];
+    }
 }
 
 - (void)stop {
     if (_timeObserver && _player) {
-        [_player removeTimeObserver:_timeObserver];
+        @try {
+            [_player removeTimeObserver:_timeObserver];
+        } @catch (NSException *ex) {
+            NSLog(@"[BitChordAddon] removeTimeObserver exception: %@", ex);
+        }
         _timeObserver = nil;
     }
     if (_failObserver) {
@@ -1198,6 +1247,7 @@ static void BCHook_miniPlayerStateDidChange(id self, SEL _cmd, id state) {
 // - (void)showPaused:(BOOL)paused  [v20@0:8B16]
 static void BCHook_miniShowPaused(id self, SEL _cmd, BOOL paused) {
     gBCActiveMiniPlayer = self;
+    gBCSpotifyNativeIsPaused = paused;
     BOOL effectivePaused = [BCPlaybackEngine shared].isAddonActive
         ? [BCPlaybackEngine shared].isPaused
         : paused;
@@ -1294,9 +1344,11 @@ static void BCHandleNowPlayingState(id state) {
     if (!BCIsAutoResolveEnabled() || !state) return;
 
     SEL pausedSel = NSSelectorFromString(@"paused");
+    BOOL stateIsPaused = NO;
     if ([state respondsToSelector:pausedSel]) {
         BOOL (*msgPaused)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
-        if (msgPaused(state, pausedSel)) return;
+        stateIsPaused = msgPaused(state, pausedSel);
+        if (stateIsPaused) return;
     }
 
     SEL trackSel = NSSelectorFromString(@"track");
@@ -1334,7 +1386,14 @@ static void BCHandleNowPlayingState(id state) {
     if (title.length == 0) return;
 
     NSString *key = uri.length > 0 ? uri : [NSString stringWithFormat:@"%@|%@", title, artist ?: @""];
-    if ([gBCLastResolvedKey isEqualToString:key]) return;
+    if ([gBCLastResolvedKey isEqualToString:key]) {
+        // Same track already resolved: if addon is actively playing and native Spotify started too, pause native.
+        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+        if (engine.isAddonActive && !engine.isPaused && !stateIsPaused) {
+            [engine pauseSpotifyNativeIfNeeded];
+        }
+        return;
+    }
     gBCLastResolvedKey = [key copy];
 
     BCDebugStep(@"01_autoresolve_start");
@@ -1349,6 +1408,28 @@ static void BCHook_showChanged(id self, SEL _cmd, id state, NSUInteger mask) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BCHandleNowPlayingState(state);
     });
+}
+
+static void BCHook_scrubberDidMoveToWindow(id self, SEL _cmd) {
+    if (gBCOrigScrubberDidMove) {
+        ((void (*)(id, SEL))gBCOrigScrubberDidMove)(self, _cmd);
+    }
+    if ([self isKindOfClass:[UIView class]]) {
+        gBCActiveScrubber = (UIView *)self;
+        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+        BCUpdateMiniPlayerBadge(gBCActiveMiniPlayer, engine.isAddonActive && BCIsShowSourceBadgeEnabled(), engine.activeTrack.addon.name, engine.activeTrack.formatLabel);
+    }
+}
+
+static void BCHook_scrubberLayoutSubviews(id self, SEL _cmd) {
+    if (gBCOrigScrubberLayout) {
+        ((void (*)(id, SEL))gBCOrigScrubberLayout)(self, _cmd);
+    }
+    if ([self isKindOfClass:[UIView class]]) {
+        gBCActiveScrubber = (UIView *)self;
+        BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+        BCUpdateMiniPlayerBadge(gBCActiveMiniPlayer, engine.isAddonActive && BCIsShowSourceBadgeEnabled(), engine.activeTrack.addon.name, engine.activeTrack.formatLabel);
+    }
 }
 
 static void BCInstallHooks(void) {
@@ -1387,6 +1468,21 @@ static void BCInstallHooks(void) {
         if (mCmd) {
             gBCOrigRunCommand = method_getImplementation(mCmd);
             method_setImplementation(mCmd, (IMP)BCHook_miniRunCommand);
+        }
+    }
+
+    // 3. Hook SGRPlayerScrubber so the source badge renders on the full-screen player (not the mini-player)
+    Class scrubberClass = NSClassFromString(@"SGRPlayerScrubber");
+    if (scrubberClass) {
+        Method mScMove = class_getInstanceMethod(scrubberClass, @selector(didMoveToWindow));
+        if (mScMove) {
+            gBCOrigScrubberDidMove = method_getImplementation(mScMove);
+            method_setImplementation(mScMove, (IMP)BCHook_scrubberDidMoveToWindow);
+        }
+        Method mScLayout = class_getInstanceMethod(scrubberClass, @selector(layoutSubviews));
+        if (mScLayout) {
+            gBCOrigScrubberLayout = method_getImplementation(mScLayout);
+            method_setImplementation(mScLayout, (IMP)BCHook_scrubberLayoutSubviews);
         }
     }
 
@@ -1584,7 +1680,7 @@ static void BCInstallHooks(void) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (!_showingSearch && section == 0) {
-        return [NSString stringWithFormat:@"Last playback step: %@\nWhen off, zero addon requests are made. Show source badge displays the active addon and format on the mini-player and Lock Screen.", BCLastDebugStep()];
+        return [NSString stringWithFormat:@"Last playback step: %@\nWhen off, zero addon requests are made. Show source badge displays the active addon and format on the full-screen player and Lock Screen.", BCLastDebugStep()];
     }
     if (!_showingSearch && section == 1) {
         return @"Tap an addon to enable/disable it. Pull down to refresh health dots. Tap Edit to reorder priority.";
