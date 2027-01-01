@@ -682,6 +682,20 @@ static IMP gBCOrigShowPaused = NULL;
 static IMP gBCOrigRunCommand = NULL;
 static IMP gBCOrigMiniDidMove = NULL;
 static IMP gBCOrigMiniStateChanged = NULL;
+static NSString *const kBCLastDebugStepKey = @"bc_last_debug_step";
+
+static void BCDebugStep(NSString *step) {
+    if (!step) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:step forKey:kBCLastDebugStepKey];
+    [ud synchronize];
+    NSLog(@"[BitChordAddon] STEP: %@", step);
+}
+
+static NSString *BCLastDebugStep(void) {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:kBCLastDebugStepKey] ?: @"(none)";
+}
+
 static IMP gBCOrigShowChanged = NULL;
 
 @interface BCPlaybackEngine : NSObject
@@ -915,13 +929,16 @@ static IMP gBCOrigShowChanged = NULL;
     id mini = gBCActiveMiniPlayer;
     if (!mini || !gBCOrigRunCommand || _spotifyNativePaused) return;
     _spotifyNativePaused = YES;
+    BCDebugStep(@"04a_pause_spotify_start");
     @try {
         // Call original SGRMiniPlayer toggle directly (bypassing our hook) to pause Spotify's underlying audio.
         ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
             mini, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
     } @catch (NSException *ex) {
+        BCDebugStep([NSString stringWithFormat:@"04a_pause_ex:%@", ex.name]);
         NSLog(@"[BitChordAddon] pauseSpotifyNativeIfNeeded exception: %@", ex);
     }
+    BCDebugStep(@"04b_pause_spotify_done");
 }
 
 - (void)playTrack:(BCTrack *)track streamURL:(NSURL *)streamURL {
@@ -933,10 +950,17 @@ static IMP gBCOrigShowChanged = NULL;
         return;
     }
 
+    BCDebugStep(@"03_playTrack_enter");
     [self pauseSpotifyNativeIfNeeded];
 
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+    BCDebugStep(@"05_audioSession_start");
+    @try {
+        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
+        [[AVAudioSession sharedInstance] setActive:YES error:nil];
+    } @catch (NSException *ex) {
+        BCDebugStep([NSString stringWithFormat:@"05_audioSession_ex:%@", ex.name]);
+    }
+    BCDebugStep(@"06_cache_lookup");
 
     NSURL *cachedURL = [[BCCacheManager shared] cachedFileURLForStreamURL:streamURL];
     NSURL *playbackURL = cachedURL ?: streamURL;
@@ -945,6 +969,7 @@ static IMP gBCOrigShowChanged = NULL;
     if (!cachedURL) {
         [[BCCacheManager shared] cacheStreamURLInBackground:streamURL];
     }
+    BCDebugStep(@"07_avplayer_item");
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playbackURL];
     if (!_player) {
         _player = [AVPlayer playerWithPlayerItem:item];
@@ -955,15 +980,27 @@ static IMP gBCOrigShowChanged = NULL;
     _activeTrack = track;
     _isAddonActive = YES;
     _isPaused = NO;
+    BCDebugStep(@"08_observers");
     [self installAudioSessionObserversIfNeeded];
-    [self installRemoteCommandsIfNeeded];
-    [self setRemoteCommandsEnabled:YES];
+    BCDebugStep(@"09_remote_cmds");
+    @try {
+        [self installRemoteCommandsIfNeeded];
+        [self setRemoteCommandsEnabled:YES];
+    } @catch (NSException *ex) {
+        BCDebugStep([NSString stringWithFormat:@"09_remote_ex:%@", ex.name]);
+    }
+    BCDebugStep(@"10_time_obs");
     [self installTimeAndFailureObserversForItem:item];
+    BCDebugStep(@"11_artwork");
     [self fetchArtworkIfNeededForTrack:track];
+    BCDebugStep(@"12_avplayer_play");
     [_player play];
 
+    BCDebugStep(@"13_now_playing_info");
     [self updateSystemNowPlayingInfo];
+    BCDebugStep(@"14_sync_mini_ui");
     [self syncMiniPlayerUI];
+    BCDebugStep(@"15_playTrack_done");
 }
 
 - (void)togglePlayPause {
@@ -1233,6 +1270,7 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
                 if (idx == 0) {
                     [BCPlaybackEngine shared].lastFallbackReason = nil;
                 }
+                BCDebugStep([NSString stringWithFormat:@"02_resolved:%@", match.formatLabel ?: @"audio"]);
                 // Play directly in the background AVPlayer wired to SGRMiniPlayer (no pop-up sheet).
                 [[BCPlaybackEngine shared] playTrack:match streamURL:streamURL];
             }];
@@ -1299,6 +1337,7 @@ static void BCHandleNowPlayingState(id state) {
     if ([gBCLastResolvedKey isEqualToString:key]) return;
     gBCLastResolvedKey = [key copy];
 
+    BCDebugStep(@"01_autoresolve_start");
     BCAutoResolveTrack(key, title, artist ?: @"");
 }
 
@@ -1541,6 +1580,11 @@ static void BCInstallHooks(void) {
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (_showingSearch) return @"Search Results";
     return section == 0 ? @"In-App Playback" : @"Configured Addons (Top = First)";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (_showingSearch || section != 0) return nil;
+    return [NSString stringWithFormat:@"Last playback step: %@", BCLastDebugStep()];
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
