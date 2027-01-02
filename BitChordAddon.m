@@ -887,6 +887,7 @@ static NSString *BCLastDebugStep(void) {
 }
 
 static IMP gBCOrigShowChanged = NULL;
+static IMP gBCOrigStoreExpectPos = NULL;
 
 @interface BCPlaybackEngine : NSObject
 @property (nonatomic, strong, readonly) AVPlayer *player;
@@ -2637,7 +2638,6 @@ static void BCHandleNowPlayingState(id state) {
 
 static IMP gBCOrigStorePosition = NULL;
 static IMP gBCOrigStoreRate = NULL;
-static IMP gBCOrigStoreExpectPos = NULL;
 
 static BOOL BCHook_nowPlayingPaused(id self, SEL _cmd) {
     BCPlaybackEngine *engine = [BCPlaybackEngine shared];
