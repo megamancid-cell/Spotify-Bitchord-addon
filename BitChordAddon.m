@@ -421,7 +421,7 @@ static const unsigned long long kBCMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
     self = [super init];
     if (self) {
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
-        config.timeoutIntervalForRequest = 7.0;
+        config.timeoutIntervalForRequest = 3.5;
         config.timeoutIntervalForResource = 12.0;
         config.waitsForConnectivity = NO;
         config.HTTPMaximumConnectionsPerHost = 6;
@@ -786,6 +786,7 @@ static IMP gBCOrigRunCommand = NULL;
 static IMP gBCOrigLiveSetPaused = NULL;
 static IMP gBCOrigNowPlayingPaused = NULL;
 static IMP gBCOrigSetNowPlayingInfo = NULL;
+static IMP gBCOrigSetPlaybackState = NULL;
 static BOOL gBCAllowNowPlayingWrite = NO;
 static BOOL gBCLastSpotifyExplicit = NO;
 static id gBCLastSpotifyArtwork = nil;
@@ -1283,7 +1284,7 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
     // Guard against trailing show:changed: notifications bouncing back to the outgoing track.
     gBCTransitionOutgoingKey = [gBCLastResolvedKey copy];
     gBCTransitionExpectedKey = [nextKey copy];
-    gBCTransitionGuardUntil = [[NSDate date] timeIntervalSince1970] + 5.0;
+    gBCTransitionGuardUntil = [[NSDate date] timeIntervalSince1970] + 12.0;
     gBCLastResolvedKey = [nextKey copy];
     BCDebugStep([NSString stringWithFormat:@"18_automix_crossfade:%@", nextTrack.title ?: @"?"]);
 
@@ -1308,6 +1309,28 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
         _player.volume = 0.0f;
     }
     [self startEqualPowerCrossfadeWithDuration:MIN(5.0, MAX(2.0, remaining))];
+    NSString *expectedURI = [gBCTransitionExpectedKey copy];
+    NSString *outgoingURI = [gBCTransitionOutgoingKey copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (![BCPlaybackEngine shared].isAddonActive) return;
+        if (!expectedURI || ![gBCLastResolvedKey isEqualToString:expectedURI]) return;
+        Class stCls = NSClassFromString(@"SGNowPlayingStore");
+        if (!stCls || ![stCls respondsToSelector:@selector(shared)]) return;
+        id st = ((id (*)(id, SEL))objc_msgSend)(stCls, @selector(shared));
+        id n = (st && [st respondsToSelector:NSSelectorFromString(@"now")]) ? ((id (*)(id, SEL))objc_msgSend)(st, NSSelectorFromString(@"now")) : nil;
+        id trk = (n && [n respondsToSelector:NSSelectorFromString(@"track")]) ? ((id (*)(id, SEL))objc_msgSend)(n, NSSelectorFromString(@"track")) : nil;
+        NSString *curURI = (trk && [trk respondsToSelector:@selector(uri)]) ? ((id (*)(id, SEL))objc_msgSend)(trk, @selector(uri)) : nil;
+        if (curURI.length > 0 && outgoingURI.length > 0 && [curURI isEqualToString:outgoingURI]) {
+            BCDebugStep(@"18c_xfade_retry_mini_next");
+            id miniRetry = gBCActiveMiniPlayer;
+            if (miniRetry && gBCOrigRunCommand) {
+                @try {
+                    ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
+                        miniRetry, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 1, ^{});
+                } @catch (NSException *ex) {}
+            }
+        }
+    });
 }
 
 - (void)installTimeAndFailureObserversForItem:(AVPlayerItem *)item {
@@ -1414,6 +1437,12 @@ static id BCLiveCommandsInstance(void) {
             // Explicit pause (never a blind toggle) so both streams cannot play at the same time.
             ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, YES);
             BCDebugStep(@"04b_pause_live_done");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (![BCPlaybackEngine shared].isAddonActive || [BCPlaybackEngine shared].isPaused) return;
+                if (!BCSpotifyStoreReportsPaused()) {
+                    BCDebugStep(@"04c_pause_still_playing");
+                }
+            });
             return;
         } @catch (NSException *ex) {
             BCDebugStep([NSString stringWithFormat:@"04a_live_pause_ex:%@", ex.name]);
@@ -1561,7 +1590,7 @@ static id BCLiveCommandsInstance(void) {
     BCDebugStep(@"07_avplayer_item");
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playbackURL];
     if (@available(iOS 10.0, *)) {
-        item.preferredForwardBufferDuration = 3.0;
+        item.preferredForwardBufferDuration = _lastPlayedFromCache ? 0.5 : 1.2;
     }
     if (!_player) {
         _player = [AVPlayer playerWithPlayerItem:item];
@@ -1608,7 +1637,11 @@ static id BCLiveCommandsInstance(void) {
     BCDebugStep(@"11_artwork");
     [self fetchArtworkIfNeededForTrack:track];
     BCDebugStep(@"12_avplayer_play");
-    [_player play];
+    if (@available(iOS 10.0, *)) {
+        [_player playImmediatelyAtRate:1.0f];
+    } else {
+        [_player play];
+    }
 
     // Apply handoff seek only once the AVPlayerItem reaches readyToPlay so progressive HTTP FLAC
     // doesn't ignore the seek and snap back to 0:01.
@@ -2237,7 +2270,7 @@ static NSString *BCCleanTitleForSearch(NSString *rawTitle) {
     NSString *s = [rawTitle copy];
     // Strip parenthetical/bracketed feat., with, explicit, remaster tags
     NSArray<NSString *> *patterns = @[
-        @"\\s*[\\(\\[](?:feat\\.?|ft\\.?|with|explicit|clean|bonus(?:\\s+track)?|deluxe|remaster(?:ed)?[^)\\]]*|radio\\s+edit|album\\s+version)[\\)\\]]",
+        @"\\s*[\\(\\[](?:feat\\.?|ft\\.?|with\\s+|explicit|clean|bonus(?:\\s+track)?|deluxe|remaster(?:ed)?|radio\\s+edit|album\\s+version)[^)\\]]*[\\)\\]]",
         @"\\s*-\\s*(?:from\\s+[\"']?.*|remaster(?:ed)?.*|single\\s+version|radio\\s+edit|bonus\\s+track|explicit|clean)$",
     ];
     for (NSString *pat in patterns) {
@@ -2361,7 +2394,8 @@ static BCTrack *BCBestMatchingTrack(NSArray<BCTrack *> *tracks, NSString *rawTit
     if (best && bestScore >= 85) {
         return best;
     }
-    BCLogEvent([NSString stringWithFormat:@"match_reject:%@ (best=%ld)", rawTitle ?: @"?", (long)bestScore]);
+    NSString *scoreStr = (bestScore == NSIntegerMin) ? @"none" : [NSString stringWithFormat:@"%ld", (long)bestScore];
+    BCLogEvent([NSString stringWithFormat:@"match_reject:%@ (count=%lu best=%@)", rawTitle ?: @"?", (unsigned long)tracks.count, scoreStr]);
     return nil;
 }
 
@@ -2422,7 +2456,7 @@ static void BCPreresolveUpcomingFromState(id state) {
     if (urls.count == 0) return;
     BCPreresolveEnsureMaps();
     id (*msgObj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
-    NSUInteger limit = MIN(ahead.count, 2);
+    NSUInteger limit = MIN(ahead.count, 3);
     for (NSUInteger i = 0; i < limit; i++) {
         id nextTrack = ahead[i];
         if (!nextTrack) continue;
@@ -2445,6 +2479,7 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
     if (!BCIsAutoResolveEnabled()) return;
     if (![gBCLastResolvedKey isEqualToString:trackKey]) return;
     if (idx >= manifestURLs.count) {
+        BCLogEvent([NSString stringWithFormat:@"02_all_addons_failed:%@", title ?: @"?"]);
         // No addon matched or all timed out: if Lossless-first paused Spotify, resume native playback cleanly.
         if (gBCLosslessFirstPausedForKey) {
             gBCLosslessFirstPausedForKey = NO;
@@ -2461,7 +2496,11 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
 
     [[BCClient shared] fetchManifest:urlStr completion:^(BCAddon *addon, NSError *err) {
         if (!addon || !BCIsAutoResolveEnabled() || ![gBCLastResolvedKey isEqualToString:trackKey]) {
-            if (err) [BCPlaybackEngine shared].lastFallbackReason = [NSString stringWithFormat:@"Manifest %@: %@", [NSURL URLWithString:urlStr].host ?: urlStr, err.localizedDescription];
+            if (err) {
+                NSString *h = [NSURL URLWithString:urlStr].host ?: urlStr;
+                [BCPlaybackEngine shared].lastFallbackReason = [NSString stringWithFormat:@"Manifest %@: %@", h, err.localizedDescription];
+                BCLogEvent([NSString stringWithFormat:@"02_err_manifest:%@ (%ld)", h, (long)err.code]);
+            }
             BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
             return;
         }
@@ -2472,6 +2511,7 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
                 [BCPlaybackEngine shared].lastFallbackReason = searchErr
                     ? [NSString stringWithFormat:@"Search %@: %@", addon.name, searchErr.localizedDescription]
                     : [NSString stringWithFormat:@"No match on %@", addon.name];
+                BCLogEvent([NSString stringWithFormat:@"02_err_search:%@ (n=%lu err=%ld)", addon.name ?: @"?", (unsigned long)tracks.count, (long)(searchErr ? searchErr.code : 0)]);
                 BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
                 return;
             }
@@ -2481,6 +2521,7 @@ static void BCAutoResolveTrackAtIndex(NSArray<NSString *> *manifestURLs, NSUInte
                     [BCPlaybackEngine shared].lastFallbackReason = streamErr
                         ? [NSString stringWithFormat:@"Stream %@: %@", addon.name, streamErr.localizedDescription]
                         : [NSString stringWithFormat:@"Empty stream URL from %@", addon.name];
+                    BCLogEvent([NSString stringWithFormat:@"02_err_stream:%@ (err=%ld)", addon.name ?: @"?", (long)(streamErr ? streamErr.code : 0)]);
                     // Timeout, 401/403, or dead stream: fall back to the next addon (or Spotify if none remain).
                     BCAutoResolveTrackAtIndex(manifestURLs, idx + 1, trackKey, title, artist, query);
                     return;
@@ -2592,6 +2633,7 @@ static void BCHandleNowPlayingState(id state) {
     if (inCrossfadeGuard) {
         if ([key isEqualToString:gBCTransitionOutgoingKey]) {
             // Ignore trailing bounce back to the outgoing track during crossfade handoff.
+            BCDebugStep(@"18b_xfade_bounce_blocked");
             return;
         }
         if (gBCTransitionExpectedKey.length > 0 && ![key isEqualToString:gBCTransitionExpectedKey]) {
@@ -2739,6 +2781,17 @@ static void BCHook_setNowPlayingInfo(id self, SEL _cmd, NSDictionary<NSString *,
     }
 }
 
+static void BCHook_setPlaybackState(id self, SEL _cmd, MPNowPlayingPlaybackState state) {
+    // While an addon stream is active, block Spotify's native playbackState writes
+    // so Lock Screen & Control Center never flip Playing -> Paused -> Playing.
+    if ([BCPlaybackEngine shared].isAddonActive && !gBCAllowNowPlayingWrite) {
+        return;
+    }
+    if (gBCOrigSetPlaybackState) {
+        ((void (*)(id, SEL, MPNowPlayingPlaybackState))gBCOrigSetPlaybackState)(self, _cmd, state);
+    }
+}
+
 static void BCInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -2821,6 +2874,13 @@ static void BCInstallHooks(void) {
         if (mSetInfo) {
             gBCOrigSetNowPlayingInfo = method_getImplementation(mSetInfo);
             method_setImplementation(mSetInfo, (IMP)BCHook_setNowPlayingInfo);
+        }
+        if (@available(iOS 13.0, *)) {
+            Method mSetState = class_getInstanceMethod(npCenterClass, @selector(setPlaybackState:));
+            if (mSetState) {
+                gBCOrigSetPlaybackState = method_getImplementation(mSetState);
+                method_setImplementation(mSetState, (IMP)BCHook_setPlaybackState);
+            }
         }
     }
 
