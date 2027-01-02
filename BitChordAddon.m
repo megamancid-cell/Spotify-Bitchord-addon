@@ -1128,6 +1128,18 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
     }
 }
 
+static void BCTellStoreJumpSoon(void) {
+    Class storeCls = NSClassFromString(@"SGNowPlayingStore");
+    if (!storeCls || ![storeCls respondsToSelector:@selector(shared)]) return;
+    id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(shared));
+    SEL sel = NSSelectorFromString(@"tellJumpSoon");
+    if (store && [store respondsToSelector:sel]) {
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(store, sel);
+        } @catch (NSException *ex) {}
+    }
+}
+
 - (void)advanceToNextTrackFromEnd {
     gBCAutoEndAdvanceUntil = [[NSDate date] timeIntervalSince1970] + 5.0;
     [self stop];
@@ -1136,6 +1148,7 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
     if (live && [live respondsToSelector:nextSel]) {
         @try {
             BCDebugStep(@"17_end_live_next");
+            BCTellStoreJumpSoon();
             ((void (*)(id, SEL))objc_msgSend)(live, nextSel);
             // Ensure playback resumes if native Spotify was explicitly paused for the finished track.
             SEL setPausedSel = NSSelectorFromString(@"setPaused:");
@@ -1299,6 +1312,7 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
     id live = BCLiveCommandsInstance();
     if (live && [live respondsToSelector:NSSelectorFromString(@"next")]) {
         @try {
+            BCTellStoreJumpSoon();
             ((void (*)(id, SEL))objc_msgSend)(live, NSSelectorFromString(@"next"));
         } @catch (NSException *ex) {}
     }
@@ -1362,6 +1376,15 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
                 double sec = CMTimeGetSeconds(time);
                 if (isfinite(sec) && sec >= 0.0) {
                     BCNudgeSpotifyClock(sec, NO);
+                }
+            }
+            if (@available(iOS 13.0, *)) {
+                MPNowPlayingInfoCenter *npc = [MPNowPlayingInfoCenter defaultCenter];
+                MPNowPlayingPlaybackState want = s.isPaused ? MPNowPlayingPlaybackStatePaused : MPNowPlayingPlaybackStatePlaying;
+                if (npc.playbackState != want) {
+                    gBCAllowNowPlayingWrite = YES;
+                    npc.playbackState = want;
+                    gBCAllowNowPlayingWrite = NO;
                 }
             }
             [s syncMiniPlayerUI];
@@ -1439,25 +1462,7 @@ static id BCLiveCommandsInstance(void) {
             // Explicit pause (never a blind toggle) so both streams cannot play at the same time.
             ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, YES);
             BCDebugStep(@"04b_pause_live_done");
-            NSString *pauseKey = [gBCLastResolvedKey copy];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (![BCPlaybackEngine shared].isAddonActive || [BCPlaybackEngine shared].isPaused) return;
-                if (!BCSpotifyStoreReportsPaused()) {
-                    if (pauseKey.length > 0 && ![gBCLastMiniFallbackPauseKey isEqualToString:pauseKey]) {
-                        gBCLastMiniFallbackPauseKey = [pauseKey copy];
-                        id miniFB = gBCActiveMiniPlayer;
-                        if (miniFB && gBCOrigRunCommand) {
-                            BCDebugStep(@"04c_pause_still_playing_mini_fb");
-                            @try {
-                                ((BOOL (*)(id, SEL, NSInteger, NSInteger, void (^)(void)))gBCOrigRunCommand)(
-                                    miniFB, NSSelectorFromString(@"runCommand:direction:orElse:"), 0, 0, ^{});
-                            } @catch (NSException *ex) {}
-                        } else {
-                            BCDebugStep(@"04c_pause_still_playing");
-                        }
-                    }
-                }
-            });
+            // Keep native pause quiet — do not blind-toggle SGRMiniPlayer (it flickers Play/Pause while addon plays).
             return;
         } @catch (NSException *ex) {
             BCDebugStep([NSString stringWithFormat:@"04a_live_pause_ex:%@", ex.name]);
@@ -1778,7 +1783,7 @@ static void BCPushEffectivePausedToUI(BOOL paused) {
     @try {
         SEL expectPausedSel = NSSelectorFromString(@"expectPaused:");
         if ([store respondsToSelector:expectPausedSel]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(store, expectPausedSel, paused);
+            ((BOOL (*)(id, SEL, BOOL))objc_msgSend)(store, expectPausedSel, paused);
         }
         SEL nowSel = NSSelectorFromString(@"now");
         id now = [store respondsToSelector:nowSel] ? ((id (*)(id, SEL))objc_msgSend)(store, nowSel) : nil;
@@ -2676,7 +2681,7 @@ static void BCHandleNowPlayingState(id state) {
     if (!trackChanged) {
         // Same track: if addon is actively playing and native Spotify started too, pause native.
         BCPlaybackEngine *engine = [BCPlaybackEngine shared];
-        BOOL cooledDown = (![gBCLastNativePauseKey isEqualToString:key] || (nowStateTS - gBCLastNativePauseAt) > 5.0);
+        BOOL cooledDown = (![gBCLastNativePauseKey isEqualToString:key] || (nowStateTS - gBCLastNativePauseAt) > 15.0);
         if (engine.isAddonActive && !engine.isPaused && !stateIsPaused && !BCSpotifyStoreReportsPaused() && cooledDown) {
             gBCLastNativePauseKey = [key copy];
             gBCLastNativePauseAt = nowStateTS;
@@ -2819,6 +2824,42 @@ static void BCHook_setPlaybackState(id self, SEL _cmd, MPNowPlayingPlaybackState
     }
 }
 
+static IMP gBCOrigClockPosition = NULL;
+static IMP gBCOrigClockRate = NULL;
+static IMP gBCOrigAutoMixStateChanged = NULL;
+
+static double BCHook_clockPosition(id self, SEL _cmd) {
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        return [engine currentElapsedSeconds];
+    }
+    if (gBCOrigClockPosition) {
+        return ((double (*)(id, SEL))gBCOrigClockPosition)(self, _cmd);
+    }
+    return 0.0;
+}
+
+static double BCHook_clockRate(id self, SEL _cmd) {
+    BCPlaybackEngine *engine = [BCPlaybackEngine shared];
+    if (engine.isAddonActive) {
+        return engine.isPaused ? 0.0 : 1.0;
+    }
+    if (gBCOrigClockRate) {
+        return ((double (*)(id, SEL))gBCOrigClockRate)(self, _cmd);
+    }
+    return 0.0;
+}
+
+static void BCHook_autoMixStateChanged(id self, SEL _cmd, id state) {
+    // Prevent Retrine's built-in AutoMix crossfade from fighting BitChordAddon's dual-AVPlayer crossfade.
+    if ([BCPlaybackEngine shared].isAddonActive && BCIsCrossfadeEnabled()) {
+        return;
+    }
+    if (gBCOrigAutoMixStateChanged) {
+        ((void (*)(id, SEL, id))gBCOrigAutoMixStateChanged)(self, _cmd, state);
+    }
+}
+
 static void BCInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -2880,6 +2921,31 @@ static void BCInstallHooks(void) {
         if (mLivePaused) {
             gBCOrigLiveSetPaused = method_getImplementation(mLivePaused);
             method_setImplementation(mLivePaused, (IMP)BCHook_liveSetPaused);
+        }
+    }
+
+    // 2b-2. Hook SGNowPlayingClock -position/-rate so synced lyrics & scrubber follow AVPlayer directly.
+    Class clockClass = NSClassFromString(@"SGNowPlayingClock");
+    if (clockClass) {
+        Method mCPos = class_getInstanceMethod(clockClass, NSSelectorFromString(@"position"));
+        if (mCPos) {
+            gBCOrigClockPosition = method_getImplementation(mCPos);
+            method_setImplementation(mCPos, (IMP)BCHook_clockPosition);
+        }
+        Method mCRate = class_getInstanceMethod(clockClass, NSSelectorFromString(@"rate"));
+        if (mCRate) {
+            gBCOrigClockRate = method_getImplementation(mCRate);
+            method_setImplementation(mCRate, (IMP)BCHook_clockRate);
+        }
+    }
+
+    // 2b-3. Hook SGAutoMixCrossfade -playerStateDidChange: so Retrine AutoMix doesn't fight our crossfade.
+    Class amxClass = NSClassFromString(@"SGAutoMixCrossfade");
+    if (amxClass) {
+        Method mAMX = class_getInstanceMethod(amxClass, NSSelectorFromString(@"playerStateDidChange:"));
+        if (mAMX) {
+            gBCOrigAutoMixStateChanged = method_getImplementation(mAMX);
+            method_setImplementation(mAMX, (IMP)BCHook_autoMixStateChanged);
         }
     }
 
