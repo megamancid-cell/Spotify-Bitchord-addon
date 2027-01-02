@@ -799,6 +799,7 @@ static void BCPreresolveUpcomingFromState(id state);
 static NSString *gBCLastResolvedKey = nil;
 static NSMutableDictionary<NSString *, NSDictionary *> *gBCPreresolvedByKey = nil;
 static NSString *gBCTransitionExpectedKey = nil;
+static NSString *gBCTransitionOutgoingKey = nil;
 static NSTimeInterval gBCTransitionGuardUntil = 0.0;
 static NSTimeInterval gBCAutoEndAdvanceUntil = 0.0;
 static double gBCLastLyricsClockPos = -10.0;
@@ -1279,9 +1280,10 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
     NSURL *nextURL = ready[@"url"];
     if (!nextTrack || !nextURL) return;
 
-    // Guard against trailing show:changed: notifications for the outgoing track killing this handoff.
+    // Guard against trailing show:changed: notifications bouncing back to the outgoing track.
+    gBCTransitionOutgoingKey = [gBCLastResolvedKey copy];
     gBCTransitionExpectedKey = [nextKey copy];
-    gBCTransitionGuardUntil = [[NSDate date] timeIntervalSince1970] + 4.5;
+    gBCTransitionGuardUntil = [[NSDate date] timeIntervalSince1970] + 5.0;
     gBCLastResolvedKey = [nextKey copy];
     BCDebugStep([NSString stringWithFormat:@"18_automix_crossfade:%@", nextTrack.title ?: @"?"]);
 
@@ -1290,15 +1292,11 @@ static void BCNudgeSpotifyClock(double seconds, BOOL force) {
     _fadeOutPlayer = _player;
     _player = nil;
 
-    // Advance Spotify's native UI while keeping native audio explicitly paused.
+    // Advance Spotify's native UI (playTrack: below pauses native audio cleanly afterward).
     id live = BCLiveCommandsInstance();
     if (live && [live respondsToSelector:NSSelectorFromString(@"next")]) {
         @try {
             ((void (*)(id, SEL))objc_msgSend)(live, NSSelectorFromString(@"next"));
-            SEL setPausedSel = NSSelectorFromString(@"setPaused:");
-            if (gBCOrigLiveSetPaused) {
-                ((void (*)(id, SEL, BOOL))gBCOrigLiveSetPaused)(live, setPausedSel, YES);
-            }
         } @catch (NSException *ex) {}
     }
 
@@ -1710,6 +1708,7 @@ static id BCLiveCommandsInstance(void) {
     [self updateSystemNowPlayingInfo];
     BCDebugStep(@"14_sync_mini_ui");
     [self syncMiniPlayerUI];
+    BCPushEffectivePausedToUI(NO);
     BCDebugStep(@"15_playTrack_done");
 }
 
@@ -2589,14 +2588,17 @@ static void BCHandleNowPlayingState(id state) {
 
     NSString *key = uri.length > 0 ? uri : [NSString stringWithFormat:@"%@|%@", title, artist ?: @""];
     NSTimeInterval nowStateTS = [[NSDate date] timeIntervalSince1970];
-    BOOL inCrossfadeGuard = (nowStateTS < gBCTransitionGuardUntil && gBCTransitionExpectedKey.length > 0);
+    BOOL inCrossfadeGuard = (nowStateTS < gBCTransitionGuardUntil && gBCTransitionOutgoingKey.length > 0);
     if (inCrossfadeGuard) {
-        if ([key isEqualToString:gBCTransitionExpectedKey]) {
+        if ([key isEqualToString:gBCTransitionOutgoingKey]) {
+            // Ignore trailing bounce back to the outgoing track during crossfade handoff.
+            return;
+        }
+        if (gBCTransitionExpectedKey.length > 0 && ![key isEqualToString:gBCTransitionExpectedKey]) {
+            // User intentionally skipped to a third track — clear guard and follow them.
             gBCTransitionGuardUntil = 0.0;
             gBCTransitionExpectedKey = nil;
-        } else {
-            // Trailing show:changed: for the outgoing track right after crossfade started — ignore so we don't kill the new song.
-            return;
+            gBCTransitionOutgoingKey = nil;
         }
     }
 
